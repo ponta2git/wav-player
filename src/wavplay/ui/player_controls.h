@@ -107,7 +107,6 @@ private:
 
     [[nodiscard]] int x(int units) const noexcept { return MulDiv(units, base_x_, 4); }
     [[nodiscard]] int y(int units) const noexcept { return MulDiv(units, base_y_, 8); }
-    void add(const wchar_t* type, std::wstring_view value, int id, DWORD style, DWORD extended = 0);
     // The time field is a standard label that this object paints: all of it
     // for WM_PAINT, and only what changed when text_reuse() sets a new text.
     void redraw_time(HWND item, std::wstring_view previous, std::wstring_view next) const noexcept;
