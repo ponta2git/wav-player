@@ -75,10 +75,6 @@ struct PrefetchRing::Impl {
     const core::UniqueHandle space_available{core::create_event()};
 
     const audio::SampleFormat output;
-    // The shape, known before the producer plans the layout: start() revalidates
-    // it, produce() plans from it, and the producer's fill_slots and the control
-    // accessors read it. layout.block holds the same value for pop().
-    const BlockShape block;
     // Auto-reset: set by the producer at the first publication and when it exits,
     // so the constructing control thread can wait while dispatching its messages.
     const core::UniqueHandle primed{core::create_event()};
@@ -96,18 +92,15 @@ struct PrefetchRing::Impl {
     std::size_t read_offset{};
     std::uint64_t next_wake{};
 
-    Impl(std::size_t frames, audio::SampleFormat format)
-        : output(format), block(plan_block_shape(frames, output.bytes()))
-    {
-    }
+    explicit Impl(audio::SampleFormat format) : output(format) {}
 
     ~Impl() { stop(); }
 
-    void start(PrepareTracks prepare, std::uint64_t first_frame, const PrefetchPolicy& policy,
-        const core::WakeHook& hook)
+    void start(PrepareTracks prepare, std::size_t block_frames, std::uint64_t first_frame,
+        const PrefetchPolicy& policy, const core::WakeHook& hook)
     {
-        // Revalidate even the largest block with metadata reserved before a worker can open a file.
-        (void)plan_block_shape(block.frames, output.bytes(), policy);
+        // Validate the block shape with metadata reserved before a worker can open a file.
+        layout.block = plan_block_shape(block_frames, output.bytes(), policy);
         // The producer owns `prepare` and calls it once, before priming. What
         // it borrows from the caller stays valid: the constructor waits until
         // that call has returned or thrown.
@@ -195,7 +188,7 @@ struct PrefetchRing::Impl {
                 throw std::out_of_range("Prefetch requires an unplayed WAV frame");
             }
             tracks.front()->seek_frame(first_frame);
-            GaplessRun run(std::move(tracks.front()), output, block.frames, policy.batch_source_bytes);
+            GaplessRun run(std::move(tracks.front()), output, layout.block.frames, policy.batch_source_bytes);
             for (std::size_t index = 1; index < tracks.size(); ++index) {
                 if (!run.append(std::move(tracks[index]))) {
                     throw std::logic_error("Unvalidated gapless track");
@@ -236,21 +229,22 @@ struct PrefetchRing::Impl {
     void fill_slots(GaplessRun& run, std::size_t slot, std::size_t blocks, bool last,
         media::WavReader::StagingBuffer staging)
     {
-        const auto frames = blocks * block.frames;
-        auto* left = pages.data() + slot * block.stride;
+        const auto& shape = layout.block;
+        const auto frames = blocks * shape.frames;
+        auto* left = pages.data() + slot * shape.stride;
         auto* right = left + layout.channel_offset;
-        const auto count = run.read({.left = left, .right = right, .block_frames = block.frames,
-            .stride = block.stride, .frames = frames}, staging);
-        if (count != (last ? frames - block.frames + layout.final_frames : frames)) {
+        const auto count = run.read({.left = left, .right = right, .block_frames = shape.frames,
+            .stride = shape.stride, .frames = frames}, staging);
+        if (count != (last ? frames - shape.frames + layout.final_frames : frames)) {
             throw std::runtime_error("Unexpected end of playback data");
         }
         if (count < frames) {
             // Zero-pad the final block after its valid frames: once per segment,
             // with the callback's primitive for one uniform instruction path.
             const auto valid = layout.final_frames * output.bytes();
-            const auto offset = (blocks - 1) * block.stride + valid;
-            core::zero_block(left + offset, block.bytes - valid);
-            core::zero_block(right + offset, block.bytes - valid);
+            const auto offset = (blocks - 1) * shape.stride + valid;
+            core::zero_block(left + offset, shape.bytes - valid);
+            core::zero_block(right + offset, shape.bytes - valid);
         }
     }
 
@@ -260,7 +254,7 @@ struct PrefetchRing::Impl {
         // ring boundaries. Readers borrow it only until their synchronous read
         // returns. No input remains here once produce finishes and parks.
         alignas(core::cache_line_size) std::array<std::byte, media::WavReader::staging_bytes> staging;
-        layout = plan_ring_layout(block, run.frame_count(), info.format.sample_rate, policy);
+        layout = plan_ring_layout(layout.block, run.frame_count(), info.format.sample_rate, policy);
         next_wake = layout.wake_interval;
         pages = core::PageAllocation(layout.allocation_bytes());
         const auto capacity = layout.capacity;
@@ -295,7 +289,7 @@ struct PrefetchRing::Impl {
             // final padding, have been filled and every page has been touched.
             if (written >= capacity) {
                 published.store(written, std::memory_order_release);
-                if (written == capacity) {
+                if (written == capacity && written < total_blocks) {
                     SetEvent(primed.get());
                     // Steady refills only: preparation, validation and priming
                     // ran at the thread's default. A hint; failure is ignored.
@@ -320,7 +314,6 @@ struct PrefetchRing::Impl {
         if (read >= written) { // Also after stop(), when consumed is terminal.
             return make_block(BlockStatus::empty, 0);
         }
-        // Geometry from layout (the first lines of Impl), not from Impl::block.
         const auto& shape = layout.block;
         const auto* data = pages.data() + read_offset;
         core::copy_stereo_blocks(left, right, data, data + layout.channel_offset, shape.bytes);
@@ -340,13 +333,13 @@ struct PrefetchRing::Impl {
 
 PrefetchRing::PrefetchRing(PrepareTracks prepare, std::size_t block_frames,
     audio::SampleFormat output, std::uint64_t first_frame, core::WakeHook hook, std::size_t producer_wakes_per_ring)
-    : impl_(block_frames, output)
+    : impl_(output)
 {
     if (!prepare) {
         throw std::invalid_argument("Playback requires a track source");
     }
     const auto policy = plane_policy(impl_.committed_size(), producer_wakes_per_ring);
-    impl_->start(std::move(prepare), first_frame, policy, hook);
+    impl_->start(std::move(prepare), block_frames, first_frame, policy, hook);
 }
 
 PrefetchRing::~PrefetchRing() = default;
@@ -358,7 +351,7 @@ const media::WavInfo& PrefetchRing::info() const noexcept
 
 std::size_t PrefetchRing::block_frames() const noexcept
 {
-    return impl_->block.frames;
+    return impl_->layout.block.frames;
 }
 
 audio::SampleFormat PrefetchRing::output_format() const noexcept
@@ -368,7 +361,7 @@ audio::SampleFormat PrefetchRing::output_format() const noexcept
 
 std::size_t PrefetchRing::block_bytes() const noexcept
 {
-    return impl_->block.bytes;
+    return impl_->layout.block.bytes;
 }
 
 bool PrefetchRing::pages_locked() const noexcept

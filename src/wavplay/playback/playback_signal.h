@@ -170,7 +170,7 @@ private:
     static constexpr Token phase_mask = ((Token{1} << 30) - 1) * phase_step;
     static constexpr Token request_flags = phase_mask | result_mask;
     static_assert(static_cast<Token>(PlaybackResult::playing) == 0);
-    static_assert(static_cast<Token>(PlaybackResult::reinitialize_required) <= result_mask);
+    static_assert(static_cast<Token>(PlaybackResult::driver_error) <= result_mask);
     static_assert(std::atomic<Token>::is_always_lock_free);
     static_assert(std::atomic<HANDLE>::is_always_lock_free);
     [[nodiscard]] static constexpr bool last_phase(Token phase) noexcept { return (phase & phase_mask) == phase_mask; }

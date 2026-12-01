@@ -20,15 +20,17 @@ std::string error_message(ASIOError error, const char* operation)
 
 void throw_if_error(ASIOError error, const char* operation)
 {
-    if (error != ASE_OK) {
-        // Cleanup can fail while handling an earlier error. Keep the original
-        // exception (and its type) so diagnosis can walk the whole failure chain.
-        // Do not attach an empty nested_exception to an ordinary leaf error.
-        if (std::current_exception()) {
-            std::throw_with_nested(std::runtime_error(error_message(error, operation)));
-        }
-        throw std::runtime_error(error_message(error, operation));
+    if (error == ASE_OK) {
+        return;
     }
+    const auto message = error_message(error, operation);
+    // Cleanup can fail while handling an earlier error. Keep the original
+    // exception (and its type) so diagnosis can walk the whole failure chain.
+    // Do not attach an empty nested_exception to an ordinary leaf error.
+    if (std::current_exception()) {
+        std::throw_with_nested(std::runtime_error(message));
+    }
+    throw std::runtime_error(message);
 }
 
 } // namespace wavplay::asio

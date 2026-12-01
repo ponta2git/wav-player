@@ -1,6 +1,7 @@
 #pragma once
 
 #include "framework/test_suite.h"
+#include "wavplay/core/win32.h"
 
 #include <windows.h>
 #include <winioctl.h>
@@ -81,9 +82,9 @@ public:
         for (;;) {
             file_ = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
             if (file_ != INVALID_HANDLE_VALUE) {
-                ResetEvent(arrived_);
+                ResetEvent(arrived_.get());
                 request_ = {};
-                request_.hEvent = arrived_;
+                request_.hEvent = arrived_.get();
                 if (!DeviceIoControl(file_, FSCTL_REQUEST_BATCH_OPLOCK, nullptr, 0, nullptr, 0, nullptr, &request_) &&
                     GetLastError() == ERROR_IO_PENDING) {
                     return; // Granted: the request stays pending until another open arrives.
@@ -92,24 +93,19 @@ public:
                 file_ = INVALID_HANDLE_VALUE;
             }
             if (std::chrono::steady_clock::now() >= deadline) {
-                CloseHandle(arrived_);
                 fail("Could not hold the gated file with a batch oplock");
             }
             Sleep(10);
         }
     }
-    ~OpenGate()
-    {
-        open();
-        CloseHandle(arrived_);
-    }
+    ~OpenGate() { open(); }
     OpenGate(const OpenGate&) = delete;
     OpenGate& operator=(const OpenGate&) = delete;
 
     // The test thread: wait until another open of the file is held.
     void wait() const
     {
-        if (WaitForSingleObject(arrived_, static_cast<DWORD>(hang_budget(std::chrono::seconds(5)).count())) !=
+        if (WaitForSingleObject(arrived_.get(), static_cast<DWORD>(hang_budget(std::chrono::seconds(5)).count())) !=
             WAIT_OBJECT_0) {
             fail("The product never opened the gated file");
         }
@@ -118,7 +114,7 @@ public:
     // True once another open of the file arrived while the gate was closed.
     [[nodiscard]] bool reached() const noexcept
     {
-        return file_ == INVALID_HANDLE_VALUE ? reached_ : WaitForSingleObject(arrived_, 0) == WAIT_OBJECT_0;
+        return file_ == INVALID_HANDLE_VALUE ? reached_ : WaitForSingleObject(arrived_.get(), 0) == WAIT_OBJECT_0;
     }
 
     // The test thread: finish a held open and let later opens pass.
@@ -127,7 +123,7 @@ public:
         if (file_ == INVALID_HANDLE_VALUE) {
             return;
         }
-        reached_ = WaitForSingleObject(arrived_, 0) == WAIT_OBJECT_0;
+        reached_ = WaitForSingleObject(arrived_.get(), 0) == WAIT_OBJECT_0;
         // Cancel a request no open has completed, and wait until Windows no
         // longer uses it. Closing the handle then releases the oplock.
         CancelIoEx(file_, &request_);
@@ -138,7 +134,7 @@ public:
     }
 
 private:
-    HANDLE arrived_;
+    wavplay::core::UniqueHandle arrived_;
     HANDLE file_{INVALID_HANDLE_VALUE};
     OVERLAPPED request_{};
     bool reached_{};

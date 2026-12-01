@@ -85,17 +85,7 @@ wavplay_test::Bytes measurement_wave(const MeasurementInput& input, std::uint32_
         return wave({extensible_pcm(2, rate, 24, 32, 3), pcm24_in32_ramp(2, frames)});
     }
     const auto bits = input.sample.valid_bits;
-    return wave({pcm_integer(2, rate, bits), bits == 16 ? pcm16_ramp(2, frames) :
-        bits == 24 ? pcm24_ramp(2, frames) : pcm32_ramp(2, frames)});
-}
-
-IO_COUNTERS process_io()
-{
-    IO_COUNTERS counters{};
-    if (!GetProcessIoCounters(GetCurrentProcess(), &counters)) {
-        wavplay::core::throw_last_error("GetProcessIoCounters");
-    }
-    return counters;
+    return wave({pcm_integer(2, rate, bits), pcm_ramp(2, frames, bits)});
 }
 
 double timestamp_cycles_per_us()
@@ -120,7 +110,7 @@ struct Counters {
 
 Counters sample(HANDLE producer)
 {
-    const auto io = process_io();
+    const auto io = wavplay_test::process_io_counters();
     ULONG64 cycles{};
     if (!QueryThreadCycleTime(producer, &cycles)) { wavplay::core::throw_last_error("QueryThreadCycleTime"); }
     return {io.ReadOperationCount, io.ReadTransferCount, cycles};
@@ -163,11 +153,11 @@ void measure_prefetch(std::wstring_view input_name, std::wstring_view output_nam
         std::array<std::int64_t, repetitions> times;
         std::array<std::uint64_t, repetitions> reads;
         for (std::size_t i = 0; i < repetitions; ++i) {
-            const auto before = process_io().ReadOperationCount;
+            const auto before = process_io_counters().ReadOperationCount;
             const auto start = Clock::now();
             const auto primed = make_ring(path, {}, width, output);
             times[i] = std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
-            reads[i] = process_io().ReadOperationCount - before;
+            reads[i] = process_io_counters().ReadOperationCount - before;
         }
         std::ranges::sort(times);
         std::ranges::sort(reads);

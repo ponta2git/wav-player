@@ -44,9 +44,6 @@ PlaybackResult change_rate(asio::DriverLease& device, ASIOSampleRate previous, s
     if (!signal.advance_clock(token, requested, PlaybackResult::playing)) {
         return signal.result();
     }
-    if (signal.snapshot() != token) {
-        return signal.result();
-    }
     const auto setting = device.set_sample_rate(requested, previous);
     // An external clock can prevent the driver from setting this rate.
     if (setting == ASE_NoClock || setting == ASE_InvalidMode) {
@@ -138,7 +135,7 @@ private:
 
     std::vector<stream::TrackInput> inputs_;
     std::wstring_view first_path_;
-    std::map<std::wstring_view, Entry, std::less<>> entries_;
+    std::map<std::wstring_view, Entry> entries_;
 };
 
 // The request's control poll for a ring's priming wait, run through the ring's
@@ -245,24 +242,33 @@ PlaybackResult run_request(asio::DriverLease& device, std::vector<stream::TrackI
             progress->rejected_error = std::move(error);
         }
     };
+    const auto refuse = [&](std::size_t index, const std::shared_ptr<media::WavReader>& source,
+        PlaybackResult reason, std::exception_ptr error = {}) noexcept {
+        if (is_track_refusal(reason)) { record_refusal(index, source, std::move(error)); }
+        signal.finish(token, reason);
+        return signal.result();
+    };
+    const auto adopt_rate = [&](IASIO& driver, std::size_t index,
+        const std::shared_ptr<media::WavReader>& source, PlaybackResult rejection, ASIOSampleRate& rate) {
+        const auto actual = asio::current_sample_rate(driver);
+        if (!actual) {
+            (void)refuse(index, source, rejection);
+            return false;
+        }
+        rate = *actual;
+        return signal.advance_clock(token, rate, PlaybackResult::playing);
+    };
     auto track = sources.open(0);
-    const auto original = asio::current_sample_rate(device.driver());
-    if (!original) {
-        if (playlist) { record_refusal(0, track); }
-        signal.finish(token, playlist ? PlaybackResult::next_rate_rejected : PlaybackResult::first_rate_rejected);
-        return signal.result();
-    }
-    if (!signal.advance_clock(token, *original, PlaybackResult::playing)) {
-        return signal.result();
-    }
-    if (interrupted()) {
+    ASIOSampleRate current{};
+    if (!adopt_rate(device.driver(), 0, track,
+            playlist ? PlaybackResult::next_rate_rejected : PlaybackResult::first_rate_rejected, current) ||
+        interrupted()) {
         return signal.result();
     }
 
-    auto current = *original;
-    bool first_track = true;
     std::size_t track_index{}, segment_index{};
     for (;;) {
+        const bool first_segment = segment_index == 0;
         // The previous segment has fully retired. Keep counts local to this
         // sample-rate run, so any number of rates cannot overflow a grand total.
         control.submitted_frames = 0;
@@ -273,12 +279,12 @@ PlaybackResult run_request(asio::DriverLease& device, std::vector<stream::TrackI
                 diagnostics->buffer_capabilities.resize(segment_index + 1);
             }
         }
-        const auto start_frame = first_track ? options.first_frame : 0;
+        const auto start_frame = first_segment ? options.first_frame : 0;
         if (progress) {
             publish_progress(*progress, track_index, start_frame, {track});
         }
         const auto requested = track->info().format.sample_rate;
-        if (!first_track) {
+        if (!first_segment) {
             // The old instance may report its restored clock before release. A fresh
             // instance has no confirmed clock until getSampleRate returns. Keep reset
             // and clock loss armed throughout this provisional phase of the same request.
@@ -290,14 +296,7 @@ PlaybackResult run_request(asio::DriverLease& device, std::vector<stream::TrackI
                 return signal.result();
             }
             asio::inquire_overload_reporting(reopened_driver);
-            const auto reopened = asio::current_sample_rate(reopened_driver);
-            if (!reopened) {
-                record_refusal(track_index, track);
-                signal.finish(token, PlaybackResult::next_rate_rejected);
-                return signal.result();
-            }
-            current = *reopened;
-            if (!signal.advance_clock(token, current, PlaybackResult::playing)) {
+            if (!adopt_rate(reopened_driver, track_index, track, PlaybackResult::next_rate_rejected, current)) {
                 return signal.result();
             }
         }
@@ -305,7 +304,7 @@ PlaybackResult run_request(asio::DriverLease& device, std::vector<stream::TrackI
         // floating-point value would change MXCSR (or fault with denormals
         // unmasked); use the same bit-only contract as clock notifications.
         if (!asio::same_clock(current, static_cast<ASIOSampleRate>(requested))) {
-            const auto refusal = first_track && !playlist ? PlaybackResult::first_rate_rejected : PlaybackResult::next_rate_rejected;
+            const auto refusal = first_segment && !playlist ? PlaybackResult::first_rate_rejected : PlaybackResult::next_rate_rejected;
             const auto result = change_rate(device, current, requested, signal, token, refusal);
             if (result != PlaybackResult::playing) {
                 if (is_track_refusal(result)) { record_refusal(track_index, track); }
@@ -319,12 +318,10 @@ PlaybackResult run_request(asio::DriverLease& device, std::vector<stream::TrackI
             return signal.result();
         }
         if (!format) {
-            if (first_track && !playlist) {
+            if (first_segment && !playlist) {
                 refuse_output_pair(driver, device.output_pair());
             }
-            record_refusal(track_index, track);
-            signal.finish(token, PlaybackResult::next_track_rejected);
-            return signal.result();
+            return refuse(track_index, track, PlaybackResult::next_track_rejected);
         }
         const auto buffer_size = asio::query_buffer_size(driver);
         if (interrupted()) {
@@ -342,13 +339,14 @@ PlaybackResult run_request(asio::DriverLease& device, std::vector<stream::TrackI
         // WAV rate as its cause. Other requests, including a track list without
         // selection, keep the selector's exception, which names the requested
         // width and the driver's limits.
-        if (playlist && !asio::accepts_buffer_frames(buffer_size, device.buffer_frames())) {
-            record_refusal(track_index, track, std::make_exception_ptr(std::invalid_argument(
-                asio::buffer_frames_refusal(buffer_size, device.buffer_frames(), requested))));
-            signal.finish(token, PlaybackResult::next_track_rejected);
-            return signal.result();
+        const auto requested_frames = device.buffer_frames();
+        if (!asio::accepts_buffer_frames(buffer_size, requested_frames)) {
+            const auto reason = asio::buffer_frames_refusal(buffer_size, requested_frames, playlist ? requested : 0);
+            if (!playlist) { throw std::invalid_argument(reason); }
+            return refuse(track_index, track, PlaybackResult::next_track_rejected,
+                std::make_exception_ptr(std::invalid_argument(reason)));
         }
-        const auto width = asio::select_buffer_frames(buffer_size, device.buffer_frames());
+        const auto width = static_cast<std::size_t>(requested_frames == 0 ? buffer_size.preferred : requested_frames);
         std::shared_ptr<media::WavReader> next;
         std::vector<std::shared_ptr<media::WavReader>> run{track};
         std::size_t next_index = track_index + 1;
@@ -429,7 +427,6 @@ PlaybackResult run_request(asio::DriverLease& device, std::vector<stream::TrackI
         track = std::move(next);
         track_index = next_index;
         ++segment_index;
-        first_track = false;
     }
 }
 

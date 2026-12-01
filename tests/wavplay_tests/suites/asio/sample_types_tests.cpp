@@ -60,22 +60,19 @@ void test_pcm_types()
         const auto format = wavplay::asio::to_sample_format(want.type);
         const std::string name(want.name);
         if (!format) {
-            throw std::runtime_error(name + ": expected a sample format");
+            fail(name + ": expected a sample format");
         }
-        expect(name + " kind", static_cast<int>(format->kind), static_cast<int>(want.kind));
+        expect(name + " kind", format->kind, want.kind);
         expect(name + " container bytes", format->container_bytes, want.bytes);
         expect(name + " valid bits", format->valid_bits, want.valid_bits);
-        expect(name + " byte order", static_cast<int>(format->byte_order), static_cast<int>(want.order));
-        expect(name + " alignment", static_cast<int>(format->alignment), static_cast<int>(want.alignment));
+        expect(name + " byte order", format->byte_order, want.order);
+        expect(name + " alignment", format->alignment, want.alignment);
         expect(name + " name", std::strcmp(wavplay::asio::sample_type_name(want.type), want.name), 0);
     }
     // These established LSB descriptors retain their exact identity.
-    expect("Int16LSB is int16_le", static_cast<int>(*wavplay::asio::to_sample_format(ASIOSTInt16LSB) ==
-        wavplay::audio::int16_le), 1);
-    expect("Int24LSB is int24_le", static_cast<int>(*wavplay::asio::to_sample_format(ASIOSTInt24LSB) ==
-        wavplay::audio::int24_le), 1);
-    expect("Int32LSB is int32_le", static_cast<int>(*wavplay::asio::to_sample_format(ASIOSTInt32LSB) ==
-        wavplay::audio::int32_le), 1);
+    expect_true("Int16LSB is int16_le", *wavplay::asio::to_sample_format(ASIOSTInt16LSB) == wavplay::audio::int16_le);
+    expect_true("Int24LSB is int24_le", *wavplay::asio::to_sample_format(ASIOSTInt24LSB) == wavplay::audio::int24_le);
+    expect_true("Int32LSB is int32_le", *wavplay::asio::to_sample_format(ASIOSTInt32LSB) == wavplay::audio::int32_le);
 }
 
 void test_integer_oracle()
@@ -100,7 +97,7 @@ void test_integer_oracle()
     expect("independent integer case count", integer_output_cases.size(), 14);
     for (std::size_t i = 0; i < integer_output_cases.size(); ++i) {
         for (std::size_t j = i + 1; j < integer_output_cases.size(); ++j) {
-            expect("integer case types are unique", static_cast<int>(integer_output_cases[i].type == integer_output_cases[j].type), 0);
+            expect_true("integer case types are unique", integer_output_cases[i].type != integer_output_cases[j].type);
         }
     }
     for (const auto& example : golden) {
@@ -181,8 +178,7 @@ void test_undescribed_types()
 {
     for (const ASIOSampleType type : std::initializer_list<ASIOSampleType>{ASIOSTDSDInt8LSB1, ASIOSTDSDInt8MSB1,
              ASIOSTDSDInt8NER8, -1}) {
-        expect("no PCM format for " + std::to_string(type),
-            static_cast<int>(wavplay::asio::to_sample_format(type).has_value()), 0);
+        expect_true("no PCM format for " + std::to_string(type), !wavplay::asio::to_sample_format(type).has_value());
     }
     expect("DSD name", std::strcmp(wavplay::asio::sample_type_name(ASIOSTDSDInt8NER8), "ASIOSTDSDInt8NER8"), 0);
     expect("unknown name", std::strcmp(wavplay::asio::sample_type_name(static_cast<ASIOSampleType>(-1)), "Unknown"), 0);

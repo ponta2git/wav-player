@@ -6,7 +6,6 @@
 #include "wavplay/ui/single_instance.h"
 #include "wavplay/control/playback_controller.h"
 #include "wavplay/core/message_wait.h"
-#include "wavplay/core/thread_hints.h"
 #include "wavplay/core/win32.h"
 
 #include <commctrl.h>
@@ -17,7 +16,6 @@
 #include <chrono>
 #include <exception>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <utility>
 
@@ -40,6 +38,20 @@ MONITORINFO monitor_info(HMONITOR monitor)
     MONITORINFO info{sizeof(info)};
     if (!GetMonitorInfoW(monitor, &info)) { core::throw_last_error("GetMonitorInfoW(player)"); }
     return info;
+}
+
+struct WindowBounds { LONG x, y, width, height; };
+
+WindowBounds clamp_to_work_area(const RECT& area, LONG x, LONG y, LONG width, LONG height, SIZE minimum = {}) noexcept
+{
+    const auto max_width = area.right - area.left;
+    const auto max_height = area.bottom - area.top;
+    const auto clamped_width = std::clamp(width, std::min(minimum.cx, max_width), max_width);
+    const auto clamped_height = std::clamp(height, std::min(minimum.cy, max_height), max_height);
+    return {
+        std::clamp(x, area.left, area.right - clamped_width),
+        std::clamp(y, area.top, area.bottom - clamped_height),
+        clamped_width, clamped_height};
 }
 
 // A coalesced window message wakes the outer loop (QS_ALLINPUT) and is also
@@ -114,36 +126,27 @@ public:
         if (!InitCommonControlsEx(&common)) {
             core::throw_last_error("InitCommonControlsEx");
         }
-        static std::once_flag registered;
-        std::call_once(registered, [] {
-            WNDCLASSW definition{};
-            definition.lpfnWndProc = window_proc;
-            definition.hInstance = GetModuleHandleW(nullptr);
-            definition.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-            definition.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
-            definition.lpszClassName = player_window_class;
-            if (!RegisterClassW(&definition)) {
-                core::throw_last_error("RegisterClassW(player)");
-            }
-        });
+        const auto instance = GetModuleHandleW(nullptr);
+        WNDCLASSW definition{};
+        definition.lpfnWndProc = window_proc;
+        definition.hInstance = instance;
+        definition.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        definition.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
+        definition.lpszClassName = player_window_class;
+        core::register_window_class(definition, "RegisterClassW(player)");
         window_ = CreateWindowExW(WS_EX_CONTROLPARENT, player_window_class, L"WAV Player",
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 680, 430,
-            nullptr, nullptr, GetModuleHandleW(nullptr), this);
+            nullptr, nullptr, instance, this);
         if (!window_) {
             core::throw_last_error("CreateWindowExW(player)");
         }
         controls_.create(window_, options);
-        auto size = controls_.window_size(true);
+        const auto size = controls_.window_size(true);
         const auto area = monitor_info(MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST)).rcWork;
-        size.cx = std::min(size.cx, area.right - area.left);
-        size.cy = std::min(size.cy, area.bottom - area.top);
         RECT initial{};
         if (!GetWindowRect(window_, &initial)) { core::throw_last_error("GetWindowRect(initial player)"); }
-        const auto left = std::clamp(initial.left, area.left, area.right - size.cx);
-        const auto top = std::clamp(initial.top, area.top, area.bottom - size.cy);
-        if (!SetWindowPos(window_, nullptr, left, top, size.cx, size.cy, SWP_NOZORDER | SWP_NOACTIVATE)) {
-            core::throw_last_error("SetWindowPos(player)");
-        }
+        const auto bounds = clamp_to_work_area(area, initial.left, initial.top, size.cx, size.cy);
+        set_bounds(bounds.x, bounds.y, bounds.width, bounds.height, "SetWindowPos(player)");
         controls_.layout();
         if (startup_error_) {
             std::rethrow_exception(startup_error_);
@@ -251,7 +254,15 @@ private:
     std::exception_ptr error_before_close_;
     playback::PlaybackResult result_before_close_{playback::PlaybackResult::stopped};
 
-    void restore_placement(const PlaybackSnapshot& snapshot)
+    void set_bounds(int x, int y, int width, int height, const char* operation, UINT extra_flags = 0) const
+    {
+        if (!SetWindowPos(window_, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE | extra_flags)) {
+            core::throw_last_error(operation);
+        }
+    }
+
+    // Runs once at startup; keep it out of refresh()'s steady progress path.
+    __declspec(noinline) void restore_placement(const PlaybackSnapshot& snapshot)
     {
         if (placed_ || (!snapshot.settings_loaded && !snapshot.faulted())) { return; }
         placed_ = true; // Placement APIs can reenter the window procedure.
@@ -262,16 +273,9 @@ private:
             // monitor can synchronously update the font and its minimum size.
             for (unsigned pass = 0; pass < 2; ++pass) {
                 const auto dpi = GetDpiForWindow(window_);
-                const auto minimum = controls_.window_size();
-                const auto width = std::clamp<LONG>(saved->width, std::min(minimum.cx, area.right - area.left),
-                    area.right - area.left);
-                const auto height = std::clamp<LONG>(saved->height, std::min(minimum.cy, area.bottom - area.top),
-                    area.bottom - area.top);
-                const auto x = std::clamp<LONG>(saved->x, area.left, area.right - width);
-                const auto y = std::clamp<LONG>(saved->y, area.top, area.bottom - height);
-                if (!SetWindowPos(window_, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE)) {
-                    core::throw_last_error("SetWindowPos(restore settings)");
-                }
+                const auto bounds = clamp_to_work_area(area, saved->x, saved->y, saved->width, saved->height,
+                    controls_.window_size());
+                set_bounds(bounds.x, bounds.y, bounds.width, bounds.height, "SetWindowPos(restore settings)");
                 if (GetDpiForWindow(window_) == dpi) { break; }
             }
             maximized_ = saved->maximized;
@@ -393,11 +397,11 @@ private:
             // an invisible window. SW_HIDE is an explicit caller/test request.
             if (!IsWindowVisible(window_) && show_command_ != SW_HIDE) { ShowWindow(window_, SW_SHOWNORMAL); }
             // Literal fallback remains usable even if the failure was allocation.
-            const wchar_t* fallback = L"The window could not update. Close after playback has been released.";
             try {
                 controls_.show_text(control_id::error, exception_message(error).c_str());
             } catch (...) {
-                controls_.show_text(control_id::error, fallback);
+                controls_.show_text(control_id::error,
+                    L"The window could not update. Close after playback has been released.");
             }
         }
         try { request_close(); } catch (...) {}
@@ -433,7 +437,7 @@ private:
     // The full render of one snapshot: every text, the list and its selection,
     // the buttons and the focus. refresh() decides whether it runs; ordinary
     // progress updates only the time and never comes here.
-    void render_controls(const PlaybackSnapshot& snapshot, bool cleanup_error)
+    __declspec(noinline) void render_controls(const PlaybackSnapshot& snapshot, bool cleanup_error)
     {
         auto error = error_text(snapshot);
         const auto operations = available(snapshot.command_state(), stop_receipt_);
@@ -517,25 +521,21 @@ private:
         if (!forced && snapshot.revision == rendered_revision_) {
             return;
         }
-        // Sent messages during a text/focus update can fail or destroy the UI,
-        // request Close, or force another refresh. Do not overwrite the nested
-        // handler's invalidation, even when the outer Win32 call returns normally.
-        const auto mark_rendered = [&] {
-            if (window_ && !destroying_ && !ui_failed_ && !refresh_forced_ &&
-                close_requested_ == close_requested_before && close_acknowledged_ == close_acknowledged_before) {
-                rendered_revision_ = snapshot.revision;
-            }
-        };
         // Track/state changes and forced refreshes already took the full-copy
         // path. A nested Close can still require the full controls below.
         if (steady_progress && !close_requested_) {
             playback_time_text(text_buffer_, snapshot.position_frames, snapshot.frame_count, snapshot.sample_rate);
             controls_.text_reuse(control_id::time, text_buffer_);
-            mark_rendered();
-            return;
+        } else {
+            render_controls(snapshot, cleanup_error);
         }
-        render_controls(snapshot, cleanup_error);
-        mark_rendered();
+        // Sent messages during a text/focus update can fail or destroy the UI,
+        // request Close, or force another refresh. Do not overwrite the nested
+        // handler's invalidation, even when the outer Win32 call returns normally.
+        if (window_ && !destroying_ && !ui_failed_ && !refresh_forced_ &&
+            close_requested_ == close_requested_before && close_acknowledged_ == close_acknowledged_before) {
+            rendered_revision_ = snapshot.revision;
+        }
     }
 
     void command(int id)
@@ -616,18 +616,14 @@ private:
             // has no DefDlgProc default-ID storage, so report the current button
             // explicitly instead of letting Enter fall back to the unrelated IDOK.
             const auto focus = GetFocus();
+            int fallback{};
             for (const auto id : {control_id::play_pause, control_id::stop}) {
                 const auto item = controls_.child(id);
-                if (item && focus == item && IsWindowEnabled(item)) {
-                    return MAKELRESULT(id, DC_HASDEFID);
-                }
+                if (!item || !IsWindowEnabled(item)) { continue; }
+                if (focus == item) { return MAKELRESULT(id, DC_HASDEFID); }
+                if (!fallback) { fallback = id; }
             }
-            for (const auto id : {control_id::play_pause, control_id::stop}) {
-                if (const auto item = controls_.child(id); item && IsWindowEnabled(item)) {
-                    return MAKELRESULT(id, DC_HASDEFID);
-                }
-            }
-            return 0;
+            return fallback ? MAKELRESULT(fallback, DC_HASDEFID) : 0;
         }
         case WM_COMMAND: {
             const auto id = LOWORD(wparam);
@@ -707,10 +703,8 @@ private:
             if (controls_.ready()) {
                 controls_.update_metrics(HIWORD(wparam));
                 const auto& bounds = *reinterpret_cast<RECT*>(lparam);
-                if (!SetWindowPos(window_, nullptr, bounds.left, bounds.top, bounds.right - bounds.left,
-                    bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE)) {
-                    core::throw_last_error("SetWindowPos(DPI)");
-                }
+                set_bounds(bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top,
+                    "SetWindowPos(DPI)");
                 controls_.layout(); // Also when the suggested bounds equal the old bounds.
             }
             return 0;
@@ -724,11 +718,9 @@ private:
                     core::throw_last_error("GetWindowRect");
                 }
                 if (current.right - current.left < minimum.cx || current.bottom - current.top < minimum.cy) {
-                    if (!SetWindowPos(window_, nullptr, 0, 0,
-                        std::max(minimum.cx, current.right - current.left),
-                        std::max(minimum.cy, current.bottom - current.top), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) {
-                        core::throw_last_error("SetWindowPos(system font)");
-                    }
+                    set_bounds(0, 0, std::max(minimum.cx, current.right - current.left),
+                        std::max(minimum.cy, current.bottom - current.top),
+                        "SetWindowPos(system font)", SWP_NOMOVE);
                 }
                 controls_.layout();
             }

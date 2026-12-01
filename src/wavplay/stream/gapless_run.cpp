@@ -9,11 +9,8 @@ namespace wavplay::stream {
 namespace {
 
 std::size_t source_batch_blocks(const audio::PlanarConverter& converter,
-    std::size_t block_frames, std::size_t batch_source_bytes)
+    std::size_t block_frames, std::size_t batch_source_bytes) noexcept
 {
-    if (block_frames == 0 || batch_source_bytes == 0) {
-        throw std::invalid_argument("Gapless run requires a block width and source batch budget");
-    }
     return std::max<std::size_t>(1, batch_source_bytes / converter.source_frame_bytes() / block_frames);
 }
 
@@ -36,9 +33,15 @@ std::shared_ptr<media::WavReader> retain_playable_track(TrackInput input)
         }
         return std::move(*retained);
     }
-    auto reader = std::holds_alternative<media::WavReader>(input)
-        ? std::get<media::WavReader>(std::move(input))
-        : media::WavReader(std::get<const wchar_t*>(input));
+    auto reader = [&] {
+        if (auto* existing = std::get_if<media::WavReader>(&input)) {
+            return std::move(*existing);
+        }
+        if (auto* path = std::get_if<const wchar_t*>(&input)) {
+            return media::WavReader(*path);
+        }
+        std::unreachable();
+    }();
     if (!reader.at_start()) {
         throw std::invalid_argument("Playback requires an unread WAV");
     }
@@ -62,6 +65,9 @@ GaplessRun::Track GaplessRun::make_track(std::shared_ptr<media::WavReader> reade
     const auto converter = audio::find_planar_converter(reader->info().format, output);
     if (!converter) {
         throw std::invalid_argument("Unsupported PCM output format");
+    }
+    if (block_frames == 0 || batch_source_bytes == 0) {
+        throw std::invalid_argument("Gapless run requires a block width and source batch budget");
     }
     const auto blocks = source_batch_blocks(*converter, block_frames, batch_source_bytes);
     return Track{std::move(reader), *converter, blocks};

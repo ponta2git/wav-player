@@ -33,17 +33,12 @@ std::string utf8(std::wstring_view text)
     return result;
 }
 
-Bytes bytes(std::string_view text)
-{
-    return Bytes(text.begin(), text.end());
-}
-
 void test_text_and_exclusions()
 {
     TempFile first, second, broken, missing;
     const std::wstring a(first.write(wave({pcm16(2, 48000), pcm16_ramp(2, 5)})));
     const std::wstring b(second.write(wave({pcm24(1, 44100), pcm24_ramp(1, 3)})));
-    const std::wstring bad(broken.write(bytes("not a WAV")));
+    const std::wstring bad(broken.write_text("not a WAV"));
     // Keep the reserved temporary name alive, so that no other fixture in this
     // process can take it (and the missing row's derived name) during the test.
     const std::wstring absent = std::wstring(missing.write({})) + L".playlist-missing";
@@ -202,9 +197,7 @@ void test_volume_guid_path()
 {
     TempFile media;
     const auto source = media.write(wave({pcm16(1, 48000), pcm16_ramp(1, 1)}));
-    const auto raw = CreateFileW(source, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (raw == INVALID_HANDLE_VALUE) { wavplay::core::throw_last_error("Open GUID-path fixture"); }
-    const wavplay::core::UniqueHandle file(raw);
+    const auto file = open_read_handle(source);
     std::array<wchar_t, 1024> final_path{};
     const auto size = GetFinalPathNameByHandleW(file.get(), final_path.data(),
         static_cast<DWORD>(final_path.size()), VOLUME_NAME_GUID);
@@ -223,19 +216,17 @@ void test_load_errors_and_startup_snapshot()
 {
     TempFile media, list;
     const std::wstring media_path(media.write(wave({pcm16(1, 48000), pcm16_ramp(1, 2)})));
-    const std::wstring list_path(list.write(bytes(utf8(media_path))));
+    const std::wstring list_path(list.write_text(utf8(media_path)));
     const auto result = load(list_path.c_str());
     expect("file loading parses the content", result.paths.size(), 1);
-    list.write(bytes("# changed after loading"));
+    list.write_text("# changed after loading");
     expect("loaded snapshot does not follow disk changes", result.paths.size(), 1);
     expect("another explicit load sees changed file", load(list_path.c_str()).paths.size(), 0);
     expect("WAV handles are released after snapshot validation", probe_file_access(media_path.c_str(), GENERIC_WRITE), ERROR_SUCCESS);
 
-    list.write(bytes("\xff"));
+    list.write_text("\xff");
     expect_throw<std::invalid_argument>("invalid file encoding is a load error", [&] { (void)load(list_path.c_str()); });
-    const auto raw = CreateFileW(list_path.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (raw == INVALID_HANDLE_VALUE) { wavplay::core::throw_last_error("Lock playlist fixture"); }
-    wavplay::core::UniqueHandle lock(raw);
+    auto lock = open_read_handle(list_path.c_str(), 0);
     expect_throw<std::system_error>("sharing denial is a load error", [&] { (void)load(list_path.c_str()); });
     lock.reset();
     const auto missing_path = list_path + L".missing-playlist";
@@ -264,7 +255,7 @@ void test_requested_stop_opens_no_entry()
 {
     TempFile media, list;
     const std::wstring media_path(media.write(wave({pcm16(1, 48000), pcm16_ramp(1, 2)})));
-    const std::wstring list_path(list.write(bytes("# list\n" + utf8(media_path) + '\n' + utf8(media_path))));
+    const std::wstring list_path(list.write_text("# list\n" + utf8(media_path) + '\n' + utf8(media_path)));
     const std::atomic<bool> requested{true}, running{false};
     {
         OpenGate entry(media_path.c_str());
@@ -294,7 +285,7 @@ void test_stop_during_last_entry_returns_list()
     for (const auto& [name, text] : {Ending{"no line end", ""}, Ending{"LF", "\n"}, Ending{"CRLF", "\r\n"},
         Ending{"CRLF, comment and blank line", "\r\n# end\r\n\r\n"}}) {
         TempFile list;
-        const std::wstring list_path(list.write(bytes("# list\r\n" + utf8(media_path) + std::string(text))));
+        const std::wstring list_path(list.write_text("# list\r\n" + utf8(media_path) + std::string(text)));
         std::atomic<bool> stop{false};
         OpenGate entry(media_path.c_str());
         auto loaded = std::async(std::launch::async, [&] { return load(list_path.c_str(), stop); });
@@ -318,7 +309,7 @@ void test_thread_error_mode_restored()
     TempFile media, list;
     const std::wstring media_path(media.write(wave({pcm16(1, 48000), pcm16_ramp(1, 2)})));
     const auto absent = media_path + L".playlist-missing";
-    const std::wstring list_path(list.write(bytes(utf8(media_path) + '\n' + utf8(absent))));
+    const std::wstring list_path(list.write_text(utf8(media_path) + '\n' + utf8(absent)));
     for (const DWORD mode : {DWORD{0}, DWORD{SEM_NOGPFAULTERRORBOX}}) {
         if (!SetThreadErrorMode(mode, nullptr)) { wavplay::core::throw_last_error("SetThreadErrorMode"); }
         const auto result = load(list_path.c_str());

@@ -179,20 +179,19 @@ std::uint8_t expected_byte(std::uint32_t bits, std::size_t byte, const SampleFor
     return static_cast<std::uint8_t>(static_cast<std::uint64_t>(scaled) >> (8 * index));
 }
 
-std::vector<std::byte> make_source(std::uint16_t channels, std::size_t frames, const SampleFormat& source_format,
-    std::size_t prefix = 0)
+std::vector<std::byte> make_source(std::uint16_t channels, std::size_t frames, const SampleFormat& source_format)
 {
     const auto source_bytes = source_format.bytes();
     const auto valid_bytes = source_format.valid_bits / 8U;
     const auto low_padding = source_bytes - valid_bytes;
-    std::vector<std::byte> source(prefix + frames * source_bytes * channels);
+    std::vector<std::byte> source(frames * source_bytes * channels);
     for (std::size_t frame = 0; frame < frames; ++frame) {
         for (std::size_t channel = 0; channel < channels; ++channel) {
             const auto bits = source_bits(frame, channel != 0, source_format);
             // The value and its storage width are independent: 24/32 has a
             // zero low byte followed by the same three bytes as packed PCM24.
             for (std::size_t byte = low_padding; byte < source_bytes; ++byte) {
-                source[prefix + (frame * channels + channel) * source_bytes + byte] =
+                source[(frame * channels + channel) * source_bytes + byte] =
                     static_cast<std::byte>(bits >> (8 * (byte - low_padding)));
             }
         }
@@ -206,12 +205,12 @@ void check_kernel(std::uint16_t channels, const SampleFormat& source_format, con
     const auto source_bytes = source_format.bytes();
     const auto converter = find_planar_converter({48000, channels, source_format}, output);
     if (!converter || !converter->kernel()) {
-        throw std::runtime_error("expected a lossless sample converter");
+        fail("expected a lossless sample converter");
     }
     expect("source frame bytes", converter->source_frame_bytes(), source_bytes * channels);
     expect("output sample bytes", converter->output_sample_bytes(), output.bytes());
-    expect("source descriptor retained", static_cast<int>(converter->source() == StreamFormat{48000, channels, source_format}), 1);
-    expect("output descriptor retained", static_cast<int>(converter->output() == output), 1);
+    expect_true("source descriptor retained", converter->source() == StreamFormat{48000, channels, source_format});
+    expect_true("output descriptor retained", converter->output() == output);
 
     // Choose actual address residues, not just offsets from a heap allocation
     // whose own alignment can change between sizes and test configurations.
@@ -268,20 +267,10 @@ void test_byte_alignments()
     }
 }
 
-void test_pcm16_kernels()
-{
-    // Frame counts cover each SIMD width (4 and 8 frames), the 24-bit kernel's two-frame
-    // store slack (6, 10, ...), scalar tails and both together.
-    for (const std::uint16_t channels : {std::uint16_t{1}, std::uint16_t{2}}) {
-        for (const auto& output : integer_outputs) {
-            for (std::size_t frames = 0; frames <= 65; ++frames) {
-                check_kernel(channels, wavplay::audio::int16_le, output, frames);
-            }
-        }
-    }
-}
-
-void test_wide_pcm_kernels(const SampleFormat& source_format, std::span<const SampleFormat> outputs = integer_outputs)
+// Frame counts cover each SIMD width (4 and 8 frames), the 24-bit kernel's
+// two-frame store slack (6, 10, ...), scalar tails, every valid bit and Float
+// exponents/NaN payloads.
+void test_source_kernels(const SampleFormat& source_format, std::span<const SampleFormat> outputs = integer_outputs)
 {
     for (const std::uint16_t channels : {std::uint16_t{1}, std::uint16_t{2}}) {
         for (const auto& output : outputs) {
@@ -291,7 +280,9 @@ void test_wide_pcm_kernels(const SampleFormat& source_format, std::span<const Sa
             for (std::size_t frames = 0; frames <= 65; ++frames) {
                 check_kernel(channels, source_format, output, frames);
             }
-            check_kernel(channels, source_format, output, 74); // Every valid bit, set alone and cleared alone.
+            if (source_format.valid_bits > 16) {
+                check_kernel(channels, source_format, output, 74); // Every valid bit, set alone and cleared alone.
+            }
             if (source_format.kind == SampleKind::floating_point) {
                 check_kernel(channels, source_format, output, 654); // All exponents and every NaN payload bit, either sign.
             }
@@ -472,7 +463,7 @@ void test_conversion_matrix()
                 for (const auto output : outputs) {
                     const bool expected = (channels == 1 || channels == 2) && accepts(source, output);
                     expect("source/channel/output precision matrix",
-                        static_cast<int>(find_planar_converter({48000, channels, source}, output).has_value()), static_cast<int>(expected));
+                        find_planar_converter({48000, channels, source}, output).has_value(), expected);
                 }
             }
         }
@@ -510,8 +501,8 @@ void test_unsupported_pairs()
         {SampleKind::integer, 4, 32, static_cast<std::endian>(0x1234)}};
     for (const auto source : source_formats) {
         for (const auto output : unsupported_outputs) {
-            expect("unsupported or noncanonical output descriptor",
-                static_cast<int>(find_planar_converter({48000, 2, source}, output).has_value()), 0);
+            expect_true("unsupported or noncanonical output descriptor",
+                !find_planar_converter({48000, 2, source}, output).has_value());
         }
     }
     const SampleFormat unsupported_sources[]{
@@ -525,8 +516,8 @@ void test_unsupported_pairs()
     for (const auto source : unsupported_sources) {
         for (const auto outputs : output_groups) {
             for (const auto output : outputs) {
-                expect("unsupported source descriptor",
-                    static_cast<int>(find_planar_converter({48000, 2, source}, output).has_value()), 0);
+                expect_true("unsupported source descriptor",
+                    !find_planar_converter({48000, 2, source}, output).has_value());
             }
         }
     }
@@ -538,8 +529,8 @@ void test_pcm24_in32_reuses_int32_kernel()
         const StreamFormat source{48000, channels, wavplay::audio::int24_in32_le};
         const auto converter = find_planar_converter(source, wavplay::audio::int32_le).value();
         const auto pcm32 = find_planar_converter({48000, channels, wavplay::audio::int32_le}, wavplay::audio::int32_le).value();
-        expect("PCM24/32 keeps its source descriptor", static_cast<int>(converter.source() == source), 1);
-        expect("PCM24/32 reuses the lossless PCM32 kernel", static_cast<int>(converter.kernel() == pcm32.kernel()), 1);
+        expect_true("PCM24/32 keeps its source descriptor", converter.source() == source);
+        expect_true("PCM24/32 reuses the lossless PCM32 kernel", converter.kernel() == pcm32.kernel());
     }
 }
 
@@ -663,7 +654,7 @@ void test_float32_reuses_bitwise_copy()
         for (const auto order : {std::endian::little, std::endian::big}) {
             const auto integer = find_planar_converter({48000, channels, wavplay::audio::int32_le}, {SampleKind::integer, 4, 32, order}).value();
             const auto floating = find_planar_converter({48000, channels, wavplay::audio::float32_le}, {SampleKind::floating_point, 4, 32, order}).value();
-            expect("same-width IEEE samples reuse bitwise copy/shuffle", static_cast<int>(integer.kernel() == floating.kernel()), 1);
+            expect_true("same-width IEEE samples reuse bitwise copy/shuffle", integer.kernel() == floating.kernel());
         }
     }
 }
@@ -729,9 +720,9 @@ void test_instruction_set_baseline()
 {
     // The baseline startup guard checks the full AVX2 toolchain requirements
     // and OS vector-state support before this suite can run.
-    expect("compiled with /arch:AVX2", static_cast<int>(__check_arch_support(__IA_SUPPORT_VECTOR256, 0)), 1);
-    expect("CPU reports SSE4.2", static_cast<int>(IsProcessorFeaturePresent(PF_SSE4_2_INSTRUCTIONS_AVAILABLE) != FALSE), 1);
-    expect("CPU reports SSSE3", static_cast<int>(IsProcessorFeaturePresent(PF_SSSE3_INSTRUCTIONS_AVAILABLE) != FALSE), 1);
+    expect_true("compiled with /arch:AVX2", __check_arch_support(__IA_SUPPORT_VECTOR256, 0) != 0);
+    expect_true("CPU reports SSE4.2", IsProcessorFeaturePresent(PF_SSE4_2_INSTRUCTIONS_AVAILABLE) != FALSE);
+    expect_true("CPU reports SSSE3", IsProcessorFeaturePresent(PF_SSSE3_INSTRUCTIONS_AVAILABLE) != FALSE);
 }
 
 } // namespace
@@ -741,20 +732,26 @@ int wavplay_test::run_planar_conversion_tests()
     TestSuite suite;
     suite.run("all integer/Float input/channel/output precision pairs", test_conversion_matrix);
     suite.run("all kernels at every input/output byte alignment modulo 32", test_byte_alignments);
-    suite.run("PCM16 mono/stereo kernels for all 14 integer output types", test_pcm16_kernels);
+    struct IntegerSource { const char* name; SampleFormat format; };
+    constexpr std::array integer_sources{
+        IntegerSource{"PCM16", wavplay::audio::int16_le},
+        IntegerSource{"PCM24", wavplay::audio::int24_le},
+        IntegerSource{"PCM24/32", wavplay::audio::int24_in32_le},
+        IntegerSource{"PCM32", wavplay::audio::int32_le}};
+    for (const auto& [name, format] : integer_sources) {
+        const auto label = std::string(name) + " kernels preserve edges and every bit in all compatible integer outputs";
+        suite.run(label.c_str(), [format] { test_source_kernels(format); });
+    }
     suite.run("every PCM16 bit pattern to all 14 integer output types", [] { test_all_pcm16_patterns(); });
-    suite.run("PCM24 kernels preserve edges and every bit in all compatible integer outputs", [] { test_wide_pcm_kernels(wavplay::audio::int24_le); });
-    suite.run("PCM24/32 kernels preserve edges and every bit in all compatible integer outputs", [] { test_wide_pcm_kernels(wavplay::audio::int24_in32_le); });
-    suite.run("PCM32 kernels preserve edges and every bit in either byte order", [] { test_wide_pcm_kernels(wavplay::audio::int32_le); });
-    suite.run("PCM16 kernels stay inside exact spans beside inaccessible pages", [] { test_guarded_spans(wavplay::audio::int16_le); });
-    suite.run("PCM24 kernels stay inside exact spans beside inaccessible pages", [] { test_guarded_spans(wavplay::audio::int24_le); });
-    suite.run("PCM24/32 kernels stay inside exact spans beside inaccessible pages", [] { test_guarded_spans(wavplay::audio::int24_in32_le); });
-    suite.run("PCM32 kernels stay inside exact spans beside inaccessible pages", [] { test_guarded_spans(wavplay::audio::int32_le); });
+    for (const auto& [name, format] : integer_sources) {
+        const auto label = std::string(name) + " kernels stay inside exact spans beside inaccessible pages";
+        suite.run(label.c_str(), [format] { test_guarded_spans(format); });
+    }
     suite.run("zero-frame conversion leaves outputs untouched", test_zero_frames);
-    suite.run("PCM16 conversion into strided blocks leaves the gaps untouched", [] { test_blocked_destination(wavplay::audio::int16_le); });
-    suite.run("PCM24 conversion into strided blocks leaves the gaps untouched", [] { test_blocked_destination(wavplay::audio::int24_le); });
-    suite.run("PCM24/32 conversion into strided blocks leaves the gaps untouched", [] { test_blocked_destination(wavplay::audio::int24_in32_le); });
-    suite.run("PCM32 conversion into strided blocks leaves the gaps untouched", [] { test_blocked_destination(wavplay::audio::int32_le); });
+    for (const auto& [name, format] : integer_sources) {
+        const auto label = std::string(name) + " conversion into strided blocks leaves the gaps untouched";
+        suite.run(label.c_str(), [format] { test_blocked_destination(format); });
+    }
     suite.run("AVX2 build and Windows CPU baseline", test_instruction_set_baseline);
     suite.run("PCM24/32 to Int32 reuses the PCM32 kernel", test_pcm24_in32_reuses_int32_kernel);
     suite.run("IEEE literal encodings include signed zero, subnormals, infinity and signaling NaN payloads", test_float_literals);
@@ -762,7 +759,7 @@ int wavplay_test::run_planar_conversion_tests()
     suite.run("Float64 groups mixing subnormals with signed zeros, normal values and NaNs", test_float64_group_mixes_zeros_and_subnormals);
     suite.run("every PCM16 bit pattern to all four Float output types", [] { test_all_pcm16_patterns(float_outputs); });
     suite.run("all Float output kernels preserve edges and every valid bit", [] {
-        for (const auto source : source_formats) { test_wide_pcm_kernels(source, float_outputs); }
+        for (const auto source : source_formats) { test_source_kernels(source, float_outputs); }
     });
     suite.run("Float kernels stay inside read-only spans beside inaccessible pages", [] {
         for (const auto source : source_formats) { test_guarded_spans(source, float_outputs); }

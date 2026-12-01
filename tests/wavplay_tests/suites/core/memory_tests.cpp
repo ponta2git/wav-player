@@ -57,6 +57,13 @@ struct WorkingSet {
     }
 };
 
+void expect_limits(std::string_view what, const WorkingSet& actual, const WorkingSet& expected)
+{
+    expect(std::string(what) + ": minimum working set", actual.minimum, expected.minimum);
+    expect(std::string(what) + ": maximum working set", actual.maximum, expected.maximum);
+    expect(std::string(what) + ": working-set flags", actual.flags, expected.flags);
+}
+
 void check_page_rounding_and_moves()
 {
     SYSTEM_INFO system{};
@@ -68,14 +75,8 @@ void check_page_rounding_and_moves()
         PageAllocation first(page + 1);
         expect("requested size stays exact", first.size(), page + 1);
         expect("committed size includes the partial page", first.committed_size(), 2 * page);
-        expect("partial final page is locked", static_cast<int>(first.locked()), 1);
-        PSAPI_WORKING_SET_EX_INFORMATION query{};
-        query.VirtualAddress = first.data() + page;
-        if (!QueryWorkingSetEx(GetCurrentProcess(), &query, sizeof(query))) {
-            wavplay::core::throw_last_error("QueryWorkingSetEx");
-        }
-        expect("final page is resident", static_cast<int>(query.VirtualAttributes.Valid), 1);
-        expect("final page is fixed", static_cast<int>(query.VirtualAttributes.Locked), 1);
+        expect_true("partial final page is locked", first.locked());
+        expect_true("final page is resident and fixed", resident_and_locked(first.data() + page));
         expect("quota covers both committed pages", WorkingSet{}.minimum, before.minimum + 2 * page);
         first.data()[page] = std::byte{0x5a};
 
@@ -92,18 +93,15 @@ void check_page_rounding_and_moves()
 #pragma warning(suppress : 26800)
         expect("moved allocation commits no pages", first.committed_size(), 0);
 #pragma warning(suppress : 26800)
-        expect("moved allocation does not report a lock", static_cast<int>(first.locked()), 0);
+        expect_true("moved allocation does not report a lock", !first.locked());
 
         const PageAllocation third(std::move(second));
         expect("move construction keeps the quota", WorkingSet{}.minimum, before.minimum + 2 * page);
-        expect("move construction keeps the lock", static_cast<int>(third.locked()), 1);
+        expect_true("move construction keeps the lock", third.locked());
 #pragma warning(suppress : 26800)
         expect("move construction empties the source", second.size(), 0);
     }
-    const WorkingSet after;
-    expect("minimum quota is restored", after.minimum, before.minimum);
-    expect("maximum quota is restored", after.maximum, before.maximum);
-    expect("working-set flags are preserved", after.flags, before.flags);
+    expect_limits("page allocation teardown", WorkingSet{}, before);
 }
 
 void check_invalid_sizes()
@@ -115,7 +113,7 @@ void check_invalid_sizes()
     const PageAllocation empty;
     expect("default allocation size", empty.size(), 0);
     expect("default allocation committed size", empty.committed_size(), 0);
-    expect("default allocation lock", static_cast<int>(empty.locked()), 0);
+    expect_true("default allocation lock", !empty.locked());
 }
 
 #pragma warning(push)
@@ -146,7 +144,7 @@ void check_resident_object()
         expect("resident construction forwards arguments", object->value, 37);
         expect("resident object has cache-line alignment",
             reinterpret_cast<std::uintptr_t>(object.get()) % alignof(ResidentPayload), 0);
-        expect("resident object lock succeeds", static_cast<int>(object.locked()), 1);
+        expect_true("resident object lock succeeds", object.locked());
         expect("resident object owns its lock quota", WorkingSet{}.minimum, before.minimum + object.committed_size());
         (*object).bytes.back() = std::byte{0x5a};
         expect("resident object exposes initialized storage", static_cast<int>(object->bytes.front()), 0);
@@ -160,17 +158,8 @@ void check_resident_object()
         allocation = region.AllocationBase;
         expect("resident object has a private committed region", region.Type, MEM_PRIVATE);
         expect("resident object region matches its committed accounting", region.RegionSize, object.committed_size());
-        SYSTEM_INFO system{};
-        GetSystemInfo(&system);
-        for (std::size_t offset = 0; offset < object.committed_size(); offset += system.dwPageSize) {
-            PSAPI_WORKING_SET_EX_INFORMATION query{};
-            query.VirtualAddress = static_cast<std::byte*>(allocation) + offset;
-            if (!QueryWorkingSetEx(GetCurrentProcess(), &query, sizeof(query))) {
-                wavplay::core::throw_last_error("QueryWorkingSetEx(resident object)");
-            }
-            expect("resident object page is present", static_cast<int>(query.VirtualAttributes.Valid), 1);
-            expect("resident object page is fixed", static_cast<int>(query.VirtualAttributes.Locked), 1);
-        }
+        expect("resident object pages are present and fixed", locked_page_count(allocation, object.committed_size()),
+            object.committed_size() / wavplay::core::page_size());
     }
     MEMORY_BASIC_INFORMATION released{};
     if (!VirtualQuery(allocation, &released, sizeof(released))) {
@@ -178,17 +167,14 @@ void check_resident_object()
     }
     expect("resident object releases its private pages", released.State, MEM_FREE);
     expect("resident object destructor runs once", destroyed, 1);
-    expect("resident object returns minimum quota", WorkingSet{}.minimum, before.minimum);
-    expect("resident object returns maximum quota", WorkingSet{}.maximum, before.maximum);
+    expect_limits("resident object teardown", WorkingSet{}, before);
 
     unsigned failed_destructors{};
     expect_throw<std::runtime_error>("resident constructor failure", [&] {
         ResidentObject<ThrowingPayload> object(failed_destructors);
     });
     expect("failed object is never destroyed as a complete object", failed_destructors, 0);
-    expect("failed resident construction returns minimum quota", WorkingSet{}.minimum, before.minimum);
-    expect("failed resident construction returns maximum quota", WorkingSet{}.maximum, before.maximum);
-    expect("resident lifetime preserves working-set flags", WorkingSet{}.flags, before.flags);
+    expect_limits("failed resident construction", WorkingSet{}, before);
 }
 
 // The image lock lasts for the life of the process, so only child processes of
@@ -211,13 +197,6 @@ DWORD protection(const void* address)
         wavplay::core::throw_last_error("VirtualQuery(image page)");
     }
     return region.Protect;
-}
-
-void expect_limits(std::string_view what, const WorkingSet& actual, const WorkingSet& expected)
-{
-    expect(std::string(what) + ": minimum working set", actual.minimum, expected.minimum);
-    expect(std::string(what) + ": maximum working set", actual.maximum, expected.maximum);
-    expect(std::string(what) + ": working-set flags", actual.flags, expected.flags);
 }
 
 void child_locks_image()
@@ -370,9 +349,7 @@ class GuardedWindow {
 public:
     explicit GuardedWindow(std::size_t bytes)
     {
-        SYSTEM_INFO system{};
-        GetSystemInfo(&system);
-        const std::size_t page = system.dwPageSize;
+        const std::size_t page = wavplay::core::page_size();
         size_ = (bytes + page - 1) / page * page;
         allocation_ = static_cast<std::byte*>(
             VirtualAlloc(nullptr, page + size_ + page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
@@ -439,28 +416,41 @@ void expect_region(const BlockCase& block, const char* region, const std::byte* 
         std::to_string(std::to_integer<int>(expected[offset])));
 }
 
+const std::array<std::byte, guard_bytes>& guard_pattern() noexcept
+{
+    static const std::array<std::byte, guard_bytes> guards = [] {
+        std::array<std::byte, guard_bytes> result;
+        result.fill(std::byte{guard_value});
+        return result;
+    }();
+    return guards;
+}
+
+void expect_guarded_block(const BlockCase& block, const std::byte* to, const std::byte* expected, std::size_t after,
+    const char* before_label = "guard before the block", const char* body_label = "block",
+    const char* after_label = "guard after the block")
+{
+    const auto* guards = guard_pattern().data();
+    expect_region(block, before_label, to - guard_bytes, guards, guard_bytes);
+    expect_region(block, body_label, to, expected, block.bytes);
+    expect_region(block, after_label, to + block.bytes, guards, after);
+}
+
 // Runs copy_block and zero_block into [to, to + bytes) with guard_bytes of
 // guards before it and `after` guard bytes after it, and checks every byte.
 void check_block(std::byte* to, const std::byte* from, std::size_t bytes, std::size_t after)
 {
     static const std::vector<std::byte> zeros(largest_block);
-    static const std::vector<std::byte> guards(guard_bytes, std::byte{guard_value});
     const auto destination = reinterpret_cast<std::uintptr_t>(to);
     const auto source = reinterpret_cast<std::uintptr_t>(from);
 
     std::memset(to - guard_bytes, guard_value, guard_bytes + bytes + after);
     copy_block(to, from, bytes);
-    const BlockCase copy{"copy_block", bytes, destination, source};
-    expect_region(copy, "guard before the block", to - guard_bytes, guards.data(), guard_bytes);
-    expect_region(copy, "block", to, from, bytes);
-    expect_region(copy, "guard after the block", to + bytes, guards.data(), after);
+    expect_guarded_block({"copy_block", bytes, destination, source}, to, from, after);
 
     std::memset(to - guard_bytes, guard_value, guard_bytes + bytes + after);
     zero_block(to, bytes);
-    const BlockCase zero{"zero_block", bytes, destination, source};
-    expect_region(zero, "guard before the block", to - guard_bytes, guards.data(), guard_bytes);
-    expect_region(zero, "block", to, zeros.data(), bytes);
-    expect_region(zero, "guard after the block", to + bytes, guards.data(), after);
+    expect_guarded_block({"zero_block", bytes, destination, source}, to, zeros.data(), after);
 }
 
 void check_block_copy_at_inaccessible_pages()
@@ -492,11 +482,6 @@ void check_block_copy_misalignment()
 void check_two_blocks(std::byte* left, std::byte* right, const std::byte* source_left,
     const std::byte* source_right, std::size_t bytes, std::size_t after)
 {
-    static const std::array<std::byte, guard_bytes> guards = [] {
-        std::array<std::byte, guard_bytes> result;
-        result.fill(std::byte{guard_value});
-        return result;
-    }();
     for (const bool duplicate : {false, true}) {
         std::memset(left - guard_bytes, guard_value, guard_bytes + bytes + after);
         std::memset(right - guard_bytes, guard_value, guard_bytes + bytes + after);
@@ -508,13 +493,11 @@ void check_two_blocks(std::byte* left, std::byte* right, const std::byte* source
         for (const bool right_channel : {false, true}) {
             const auto* to = right_channel ? right : left;
             const auto* from = right_channel && !duplicate ? source_right : source_left;
-            const BlockCase operation{duplicate ? "duplicate_block" : "copy_stereo_blocks", bytes,
-                reinterpret_cast<std::uintptr_t>(to), reinterpret_cast<std::uintptr_t>(from)};
-            expect_region(operation, right_channel ? "right leading guard" : "left leading guard",
-                to - guard_bytes, guards.data(), guard_bytes);
-            expect_region(operation, right_channel ? "right block" : "left block", to, from, bytes);
-            expect_region(operation, right_channel ? "right trailing guard" : "left trailing guard",
-                to + bytes, guards.data(), after);
+            expect_guarded_block({duplicate ? "duplicate_block" : "copy_stereo_blocks", bytes,
+                reinterpret_cast<std::uintptr_t>(to), reinterpret_cast<std::uintptr_t>(from)}, to, from, after,
+                right_channel ? "right leading guard" : "left leading guard",
+                right_channel ? "right block" : "left block",
+                right_channel ? "right trailing guard" : "left trailing guard");
         }
     }
 }

@@ -40,28 +40,59 @@ struct LocalFreeDeleter {
 template <class T>
 using LocalPtr = std::unique_ptr<T, LocalFreeDeleter>;
 
+// Decodes a byte string with MultiByteToWideChar. Returns no value for invalid
+// text or lengths beyond INT_MAX; only an allocation failure throws.
+[[nodiscard]] inline std::optional<std::wstring> multibyte_to_wide(
+    UINT code_page, DWORD flags, std::string_view text)
+{
+    if (text.empty()) {
+        return std::wstring();
+    }
+    if (text.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
+        return std::nullopt;
+    }
+    const auto bytes = static_cast<int>(text.size());
+    const auto length = MultiByteToWideChar(code_page, flags, text.data(), bytes, nullptr, 0);
+    if (length <= 0) {
+        return std::nullopt;
+    }
+    std::wstring wide(static_cast<std::size_t>(length), L'\0');
+    if (MultiByteToWideChar(code_page, flags, text.data(), bytes, wide.data(), length) != length) {
+        return std::nullopt;
+    }
+    return wide;
+}
+
 // Strict UTF-8 to UTF-16 (MB_ERR_INVALID_CHARS): no value for invalid UTF-8
 // or text beyond INT_MAX bytes. A BOM decodes to U+FEFF and NUL to L'\0';
 // callers strip or refuse them and report invalid text with their own error.
 // Only an allocation failure throws.
 [[nodiscard]] inline std::optional<std::wstring> utf8_to_wide(std::string_view utf8)
 {
+    return multibyte_to_wide(CP_UTF8, MB_ERR_INVALID_CHARS, utf8);
+}
+
+// Strict UTF-8 validation without allocating the decoded UTF-16 string.
+[[nodiscard]] inline bool is_valid_utf8(std::string_view utf8) noexcept
+{
     if (utf8.empty()) {
-        return std::wstring();
+        return true;
     }
     if (utf8.size() > static_cast<std::size_t>((std::numeric_limits<int>::max)())) {
-        return std::nullopt;
+        return false;
     }
-    const auto bytes = static_cast<int>(utf8.size());
-    const auto length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), bytes, nullptr, 0);
-    if (length <= 0) {
-        return std::nullopt;
+    return MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(),
+        static_cast<int>(utf8.size()), nullptr, 0) > 0;
+}
+
+inline void register_window_class(const WNDCLASSW& cls, const char* operation)
+{
+    if (!RegisterClassW(&cls)) {
+        const auto error = GetLastError();
+        if (error != ERROR_CLASS_ALREADY_EXISTS) {
+            throw_win32_error(error, operation);
+        }
     }
-    std::wstring wide(static_cast<std::size_t>(length), L'\0');
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), bytes, wide.data(), length) != length) {
-        return std::nullopt;
-    }
-    return wide;
 }
 
 // An unnamed auto-reset event, initially nonsignaled.

@@ -27,25 +27,26 @@ constexpr auto msb = std::endian::big;
 
 std::optional<audio::SampleFormat> to_sample_format(ASIOSampleType type) noexcept
 {
-    switch (type) {
-    case ASIOSTInt16LSB: return integer(2, 16, lsb);
-    case ASIOSTInt24LSB: return integer(3, 24, lsb);
-    case ASIOSTInt32LSB: return integer(4, 32, lsb);
-    case ASIOSTFloat32LSB: return floating(4, lsb);
-    case ASIOSTFloat64LSB: return floating(8, lsb);
-    case ASIOSTInt32LSB16: return integer(4, 16, lsb, BitAlignment::lsb);
-    case ASIOSTInt32LSB18: return integer(4, 18, lsb, BitAlignment::lsb);
-    case ASIOSTInt32LSB20: return integer(4, 20, lsb, BitAlignment::lsb);
-    case ASIOSTInt32LSB24: return integer(4, 24, lsb, BitAlignment::lsb);
-    case ASIOSTInt16MSB: return integer(2, 16, msb);
-    case ASIOSTInt24MSB: return integer(3, 24, msb);
-    case ASIOSTInt32MSB: return integer(4, 32, msb);
-    case ASIOSTFloat32MSB: return floating(4, msb);
-    case ASIOSTFloat64MSB: return floating(8, msb);
-    case ASIOSTInt32MSB16: return integer(4, 16, msb, BitAlignment::lsb);
-    case ASIOSTInt32MSB18: return integer(4, 18, msb, BitAlignment::lsb);
-    case ASIOSTInt32MSB20: return integer(4, 20, msb, BitAlignment::lsb);
-    case ASIOSTInt32MSB24: return integer(4, 24, msb, BitAlignment::lsb);
+    // In the Steinberg SDK, every supported LSB type sits exactly 16 above its MSB peer.
+    static_assert(ASIOSTInt16LSB == ASIOSTInt16MSB + 16 && ASIOSTInt24LSB == ASIOSTInt24MSB + 16 &&
+        ASIOSTInt32LSB == ASIOSTInt32MSB + 16 && ASIOSTFloat32LSB == ASIOSTFloat32MSB + 16 &&
+        ASIOSTFloat64LSB == ASIOSTFloat64MSB + 16 && ASIOSTInt32LSB16 == ASIOSTInt32MSB16 + 16 &&
+        ASIOSTInt32LSB18 == ASIOSTInt32MSB18 + 16 && ASIOSTInt32LSB20 == ASIOSTInt32MSB20 + 16 &&
+        ASIOSTInt32LSB24 == ASIOSTInt32MSB24 + 16);
+    if (static_cast<unsigned long>(type) > static_cast<unsigned long>(ASIOSTInt32LSB24)) {
+        return std::nullopt;
+    }
+    const auto order = (type & 16) != 0 ? lsb : msb;
+    switch (type & ~16L) {
+    case ASIOSTInt16MSB: return integer(2, 16, order);
+    case ASIOSTInt24MSB: return integer(3, 24, order);
+    case ASIOSTInt32MSB: return integer(4, 32, order);
+    case ASIOSTFloat32MSB: return floating(4, order);
+    case ASIOSTFloat64MSB: return floating(8, order);
+    case ASIOSTInt32MSB16: return integer(4, 16, order, BitAlignment::lsb);
+    case ASIOSTInt32MSB18: return integer(4, 18, order, BitAlignment::lsb);
+    case ASIOSTInt32MSB20: return integer(4, 20, order, BitAlignment::lsb);
+    case ASIOSTInt32MSB24: return integer(4, 24, order, BitAlignment::lsb);
     default: return std::nullopt;
     }
 }

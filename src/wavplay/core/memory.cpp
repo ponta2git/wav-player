@@ -84,15 +84,14 @@ PageAllocation::PageAllocation(std::size_t bytes)
         throw std::length_error("Page allocation size overflows page rounding");
     }
     const auto committed_size = align_up(bytes, page);
-    pages_ = decltype(pages_)(static_cast<std::byte*>(
-        VirtualAlloc(nullptr, committed_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)),
-        Release{bytes, committed_size});
-    if (!pages_) {
+    auto* const raw = static_cast<std::byte*>(
+        VirtualAlloc(nullptr, committed_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!raw) {
         throw_last_error("VirtualAlloc");
     }
     // Both Windows APIs operate on complete pages. Using the requested byte
     // count for quota changes can leak or consume a page on every release.
-    pages_.get_deleter().locked = lock_pages(pages_.get(), committed_size);
+    pages_ = decltype(pages_)(raw, Release{bytes, committed_size, lock_pages(raw, committed_size)});
 }
 
 void PageAllocation::Release::operator()(std::byte* pages) const noexcept

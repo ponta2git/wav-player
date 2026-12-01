@@ -5,24 +5,26 @@
 #include "wavplay/ui/player_text.h"
 #include "wavplay/ui/player_window.h"
 #include "wavplay/settings/device_config.h"
+#include "doubles/registered_driver.h"
 #include "fixtures/call_gate.h"
+#include "fixtures/playback_fixture.h"
 #include "fixtures/thread_state.h"
 #include "fixtures/ui_desktop_guard.h"
-#include "fixtures/playback_fixture.h"
+#include "framework/supervisor.h"
 
 #include <imm.h>
 #include <commctrl.h>
 
 #include <algorithm>
-#include <atomic>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <exception>
-#include <future>
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -43,77 +45,54 @@ namespace {
 using namespace wavplay_test;
 using namespace std::chrono_literals;
 namespace ui = wavplay::ui;
-constexpr wchar_t selected_text[] = L"{76543210-89AB-CDEF-8123-456789ABCDEF}";
 
-class GuiDriver final : public MockAsio {
-public:
-    static constexpr long frames = 48;
-    // Callbacks have no real-time clock in these tests. A whole 4,099-frame run
-    // after 100 ms of start silence, with its drain, takes fewer than this.
-    static constexpr unsigned run_pulses = 256;
-    std::function<void()> on_init, on_release;
-    bool fail_init{}, refuse_restore{};
-    unsigned references{}, releases{}, activations{}, inits{};
-    std::vector<std::vector<Block>> captures;
+// Callbacks have no real-time clock in these tests. A whole 4,099-frame run
+// after 100 ms of start silence, with its drain, takes fewer than this.
+constexpr unsigned run_pulses = 256;
 
-    GuiDriver()
+struct PopupStaticWindow {
+    HWND handle{};
+
+    explicit PopupStaticWindow(const char* error, DWORD ex_style = 0, DWORD style = WS_POPUP)
+        : handle(CreateWindowExW(ex_style, L"STATIC", L"", style,
+            0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr))
     {
-        buffer_size = {frames, frames, frames, 0};
-        next_width = frames;
-        latency = next_latency = 73;
+        if (!handle && error) { throw std::runtime_error(error); }
     }
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
-    ULONG STDMETHODCALLTYPE Release() override
-    {
-        if (on_release) { on_release(); }
-        ++releases;
-        return --references;
-    }
-    ASIOBool init(void*) override
-    {
-        ++inits;
-        if (on_init) { on_init(); }
-        return fail_init ? ASIOFalse : ASIOTrue;
-    }
-    ASIOError start() override
-    {
-        const std::lock_guard lock(clock_gate_);
-        started = std::promise<void>{};
-        return MockAsio::start();
-    }
-    ASIOError stop() override
-    {
-        const std::lock_guard lock(clock_gate_);
-        const auto result = MockAsio::stop();
-        if (result == ASE_OK) { captures.push_back(submitted); }
-        return result;
-    }
-    ASIOError setSampleRate(ASIOSampleRate rate) override
-    {
-        if (refuse_restore && rate == 44100) { return ASE_HWMalfunction; }
-        return MockAsio::setSampleRate(rate);
-    }
-    void pulse()
-    {
-        const std::lock_guard lock(clock_gate_);
-        tick();
-    }
-    void check_closed() const
-    {
-        expect("GUI releases every driver instance", releases, activations);
-        expect("GUI retains no driver reference", references, 0);
-        expect("GUI disposes every allocation", disposals, creates);
-    }
-protected:
-    IASIO* activated(const CLSID& clsid) override
-    {
-        expect("GUI opens the requested CLSID", IsEqualCLSID(clsid, selected), TRUE);
-        ++activations;
-        AddRef();
-        return this;
-    }
-private:
-    std::mutex clock_gate_;
+    ~PopupStaticWindow() { if (handle) { DestroyWindow(handle); } }
+    PopupStaticWindow(const PopupStaticWindow&) = delete;
+    PopupStaticWindow& operator=(const PopupStaticWindow&) = delete;
+};
+
+struct SelectedObject {
+    HDC dc;
+    HGDIOBJ previous;
+    SelectedObject(HDC target, HGDIOBJ object) noexcept : dc(target), previous(SelectObject(target, object)) {}
+    ~SelectedObject() { if (previous && previous != HGDI_ERROR) { SelectObject(dc, previous); } }
+    SelectedObject(const SelectedObject&) = delete;
+    SelectedObject& operator=(const SelectedObject&) = delete;
+};
+
+std::wstring window_text(HWND window)
+{
+    std::array<wchar_t, 1024> value{};
+    const auto size = GetWindowTextW(window, value.data(), static_cast<int>(value.size()));
+    return std::wstring(value.data(), static_cast<std::size_t>(size));
+}
+
+void pulse_and_wake(ControllerDriver& driver, unsigned count)
+{
+    for (unsigned index = 0; index < count; ++index) { driver.pulse(); }
+    wavplay::playback::wake_playback_control();
+}
+
+struct GuiOptions {
+    std::wstring path{};
+    int show_command = SW_HIDE;
+    std::chrono::milliseconds start_silence = 0ms;
+    std::wstring settings_path{};
+    bool read_selected_device{};
+    std::wstring playlist_path{};
 };
 
 // Run the actual product message loop. The test never replaces its WndProc or
@@ -121,16 +100,13 @@ private:
 // call is held indefinitely by a test-controlled gate.
 class Gui {
 public:
-    Gui(MockAsio& driver, std::wstring path, int show_command = SW_HIDE, std::chrono::milliseconds start_silence = 0ms,
-        std::wstring settings_path = {}, bool read_selected_device = false, std::wstring playlist_path = {},
-        std::source_location location = std::source_location::current())
+    Gui(MockAsio& driver, GuiOptions options, std::source_location location = std::source_location::current())
     {
         try {
             std::promise<DWORD> started;
             auto thread = started.get_future();
-            done_ = TestThread<int>([this, activate = driver.activation(), path = std::move(path),
-                started = std::move(started), show_command, start_silence, settings_path = std::move(settings_path),
-                read_selected_device, playlist_path = std::move(playlist_path)]() mutable {
+            done_ = TestThread<int>([this, activate = driver.activation(), options = std::move(options),
+                started = std::move(started)]() mutable {
                 // Hooks must be removed while their target thread still exists,
                 // including when the product loop throws or exits early.
                 const struct HookLifetime {
@@ -139,9 +115,9 @@ public:
                 } hooks{*this};
                 entry_priorities_ = thread_priorities(GetCurrentThread());
                 started.set_value(GetCurrentThreadId());
-                const auto code = ui::run_player_window({read_selected_device ? CLSID{} : selected, std::move(path),
-                    std::move(settings_path), std::move(playlist_path)}, show_command,
-                    std::move(activate), {.start_silence = start_silence});
+                const auto code = ui::run_player_window({options.read_selected_device ? CLSID{} : selected,
+                    std::move(options.path), std::move(options.settings_path), std::move(options.playlist_path)},
+                    options.show_command, std::move(activate), {.start_silence = options.start_silence});
                 // Read after finish(), once this future is ready. A failed
                 // query is recorded rather than replacing the exit code.
                 try {
@@ -193,6 +169,10 @@ public:
             throw;
         }
     }
+    Gui(MockAsio& driver, std::wstring path, int show_command = SW_HIDE, std::chrono::milliseconds start_silence = 0ms,
+        std::source_location location = std::source_location::current())
+        : Gui(driver, {.path = std::move(path), .show_command = show_command, .start_silence = start_silence}, location)
+    {}
     ~Gui() { cleanup(); }
     void cleanup() noexcept
     {
@@ -256,14 +236,14 @@ public:
     {
         ResetEvent(barrier_.get());
         expect("window destruction probe is queued", PostThreadMessageW(thread_, focus_message,
-            reinterpret_cast<WPARAM>(this), 7), TRUE);
+            reinterpret_cast<WPARAM>(this), static_cast<LPARAM>(Probe::destroy_on_notify)), TRUE);
         publish();
         wait_for(barrier_.get(), "external window destruction");
-        expect("the product queued a notification before the destruction", static_cast<int>(destroy_timed_out_.load()), 0);
+        expect_true("the product queued a notification before the destruction", !destroy_timed_out_.load());
     }
     void check_no_input_method()
     {
-        probe_focus(5);
+        probe_focus(Probe::check_ime);
         expect("IME probe executes on the window's owning thread", ime_probe_thread_.load(), thread_);
         expect("read-only GUI has no default IME window", ime_windows_.load(), 0);
     }
@@ -271,14 +251,14 @@ public:
     {
         ResetEvent(barrier_.get());
         expect("nested UI loop request is queued", PostThreadMessageW(thread_, focus_message,
-            reinterpret_cast<WPARAM>(this), 6), TRUE);
+            reinterpret_cast<WPARAM>(this), static_cast<LPARAM>(Probe::modal_loop)), TRUE);
         wait_for(modal_entered_.get(), "nested UI loop entry");
     }
     void end_modal_loop()
     {
         SetEvent(modal_release_.get());
         wait_for(barrier_.get(), "nested UI loop exit");
-        expect("nested UI loop has no wait failure", static_cast<int>(modal_failed_.load()), 0);
+        expect_true("nested UI loop has no wait failure", !modal_failed_.load());
     }
     void responsive(std::source_location location = std::source_location::current()) const
     {
@@ -298,6 +278,11 @@ public:
     void click(int id, std::source_location location = std::source_location::current()) const
     {
         (void)send(window, WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), reinterpret_cast<LPARAM>(GetDlgItem(window, id)), location);
+    }
+    void start_playing(std::source_location location = std::source_location::current())
+    {
+        click(ui::control_id::play_pause, location);
+        settled(L"Playing", nullptr, 1, location);
     }
     LRESULT selected_track(std::source_location location = std::source_location::current()) const
     {
@@ -319,22 +304,21 @@ public:
     }
     HWND focused_window()
     {
-        probe_focus(0);
+        probe_focus(Probe::inspect);
         return observed_focus_.load();
     }
     void focus(int id)
     {
         requested_focus_.store(id ? GetDlgItem(window, id) : window);
-        probe_focus(1);
-        expect("GUI focus setup reaches its control",
-            static_cast<int>(observed_focus_.load() == requested_focus_.load()), 1);
+        probe_focus(Probe::focus);
+        expect_true("GUI focus setup reaches its control", observed_focus_.load() == requested_focus_.load());
     }
     void reactivate()
     {
         requested_focus_.store(window);
         activation_changed_.store(false);
-        probe_focus(2);
-        expect("GUI focus test activates a different top-level window", static_cast<int>(activation_changed_.load()), 1);
+        probe_focus(Probe::reactivate);
+        expect_true("GUI focus test activates a different top-level window", activation_changed_.load());
     }
     HWND require_keyboard_focus(const char* phase = "GUI",
         std::source_location location = std::source_location::current())
@@ -353,8 +337,7 @@ public:
                 ", foreground PID=" + std::to_string(foreground_process) + ", test PID=" +
                 std::to_string(GetCurrentProcessId()) + ", class=" + foreground_class + ")" + detail::location_suffix(location));
         }
-        expect("GUI keyboard target belongs to the player",
-            static_cast<int>(target == window || IsChild(window, target)), 1);
+        expect_true("GUI keyboard target belongs to the player", target == window || IsChild(window, target));
         expect("GUI keyboard target stays enabled", IsWindowEnabled(target), TRUE);
         return target;
     }
@@ -372,35 +355,24 @@ public:
         std::source_location location = std::source_location::current())
     {
         activate_for_keyboard();
-        modifiers_.store(modifiers);
-        probe_focus(3);
-        if (!keyboard_state_ok_.load()) {
-            throw std::runtime_error("Cannot prepare the GUI keyboard modifier state" + detail::location_suffix(location));
-        }
+        ScopedModifiers held(*this, modifiers, location);
         try {
             focused_key(key);
             drain_input();
         } catch (const std::exception& error) {
-            probe_focus(4);
             throw std::runtime_error("modifier " + std::to_string(modifiers) + ": " + error.what());
-        } catch (...) {
-            probe_focus(4);
-            throw;
         }
-        probe_focus(4);
-        if (!keyboard_state_ok_.load()) {
-            throw std::runtime_error("Cannot restore the GUI keyboard modifier state" + detail::location_suffix(location));
-        }
+        held.restore(location);
     }
-    void mnemonic(wchar_t key)
+    void mnemonic(wchar_t key, std::source_location location = std::source_location::current())
     {
         activate_for_keyboard();
-        modifiers_.store(Modifier::alt);
-        probe_focus(3);
+        ScopedModifiers held(*this, Modifier::alt, location);
         const auto phase = std::string("mnemonic ") + static_cast<char>(key);
-        expect("GUI mnemonic is queued", PostMessageW(require_keyboard_focus(phase.c_str()), WM_SYSCHAR, key, (LPARAM{1} << 29) | 1), TRUE);
+        expect("GUI mnemonic is queued",
+            PostMessageW(require_keyboard_focus(phase.c_str(), location), WM_SYSCHAR, key, (LPARAM{1} << 29) | 1), TRUE);
         drain_input();
-        probe_focus(4);
+        held.restore(location);
     }
     void quit(int code) const
     {
@@ -409,7 +381,7 @@ public:
     }
     // Delivers `pulses` driver callbacks after each read of the state that
     // does not match yet.
-    void state(std::wstring_view expected, GuiDriver* driver = nullptr, unsigned pulses = 1,
+    void state(std::wstring_view expected, ControllerDriver* driver = nullptr, unsigned pulses = 1,
         std::source_location location = std::source_location::current())
     {
         wait_until([&] {
@@ -418,7 +390,7 @@ public:
             return false;
         }, "GUI state transition", location);
     }
-    void settled(std::wstring_view expected, GuiDriver* driver = nullptr, unsigned pulses = 1,
+    void settled(std::wstring_view expected, ControllerDriver* driver = nullptr, unsigned pulses = 1,
         std::source_location location = std::source_location::current())
     {
         state(expected, driver, pulses, location);
@@ -427,7 +399,7 @@ public:
     // A Pause must reach playback before the track ends, so waits for Paused
     // pulse once per read. Playing to EOF waits for no request, so each read
     // may deliver a whole run of callbacks.
-    void play_to_end(GuiDriver& driver) { settled(L"Completed", &driver, GuiDriver::run_pulses); }
+    void play_to_end(ControllerDriver& driver) { settled(L"Completed", &driver, run_pulses); }
     void request_close() const { expect("GUI close is queued", PostMessageW(window, WM_CLOSE, 0, 0), TRUE); }
     void drain_input()
     {
@@ -444,7 +416,7 @@ public:
             fail("GUI did not finish closing" + detail::location_suffix(location));
         }
         const int code = done_.get();
-        expect("GUI test hooks release before their target thread exits", static_cast<int>(hook_cleanup_failed_), 0);
+        expect_true("GUI test hooks release before their target thread exits", !hook_cleanup_failed_);
         expect("GUI window is destroyed after cleanup", IsWindow(window), FALSE);
         return code;
     }
@@ -493,6 +465,38 @@ public:
         }
     }
 private:
+    enum class Probe : LPARAM {
+        inspect, focus, reactivate, set_modifiers, restore_modifiers, check_ime, modal_loop, destroy_on_notify
+    };
+    struct ScopedModifiers {
+        Gui& gui;
+        bool active{};
+        ScopedModifiers(Gui& target, unsigned modifiers, std::source_location location) : gui(target)
+        {
+            gui.modifiers_.store(modifiers);
+            gui.probe_focus(Probe::set_modifiers);
+            if (!gui.keyboard_state_ok_.load()) {
+                throw std::runtime_error("Cannot prepare the GUI keyboard modifier state" + detail::location_suffix(location));
+            }
+            active = true;
+        }
+        void restore(std::source_location location)
+        {
+            if (std::exchange(active, false)) {
+                gui.probe_focus(Probe::restore_modifiers);
+                if (!gui.keyboard_state_ok_.load()) {
+                    throw std::runtime_error("Cannot restore the GUI keyboard modifier state" + detail::location_suffix(location));
+                }
+            }
+        }
+        ~ScopedModifiers()
+        {
+            if (active) {
+                try { gui.probe_focus(Probe::restore_modifiers); } catch (...) {}
+            }
+        }
+    };
+
     DWORD thread_{};
     HHOOK hook_{}, update_hook_{};
     std::mutex hook_gate_;
@@ -541,14 +545,14 @@ private:
         // Another process can deactivate a visible test window. Establish the
         // input precondition before installing simulated modifier state, but
         // never repair missing child focus while the player is still active.
-        probe_focus(0);
+        probe_focus(Probe::inspect);
         if (observed_active_.load() != window) { reactivate(); }
     }
-    void probe_focus(LPARAM operation)
+    void probe_focus(Probe operation)
     {
         ResetEvent(barrier_.get());
         expect("GUI focus probe is queued", PostThreadMessageW(thread_, focus_message,
-            reinterpret_cast<WPARAM>(this), operation), TRUE);
+            reinterpret_cast<WPARAM>(this), static_cast<LPARAM>(operation)), TRUE);
         wait_for(barrier_.get(), "GUI focus probe");
     }
     void check_running(const char* operation, std::chrono::steady_clock::time_point deadline,
@@ -621,21 +625,25 @@ private:
                 SetEvent(reinterpret_cast<HANDLE>(message.wParam));
             } else if (!message.hwnd && message.message == focus_message) {
                 auto& gui = *reinterpret_cast<Gui*>(message.wParam);
-                if (message.lParam == 1) {
+                switch (static_cast<Probe>(message.lParam)) {
+                case Probe::inspect:
+                    break;
+                case Probe::focus:
                     SetFocus(gui.requested_focus_.load());
-                } else if (message.lParam == 2) {
+                    break;
+                case Probe::reactivate: {
                     // Transition through a real top-level window: NULL is not
                     // a documented deactivation operand for SetActiveWindow.
-                    const auto other = CreateWindowExW(WS_EX_TOOLWINDOW, L"STATIC", L"", WS_POPUP,
-                        0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
-                    if (other) {
-                        ShowWindow(other, SW_SHOWNOACTIVATE);
-                        SetActiveWindow(other);
-                        gui.activation_changed_.store(GetActiveWindow() == other);
+                    PopupStaticWindow other(nullptr, WS_EX_TOOLWINDOW);
+                    if (other.handle) {
+                        ShowWindow(other.handle, SW_SHOWNOACTIVATE);
+                        SetActiveWindow(other.handle);
+                        gui.activation_changed_.store(GetActiveWindow() == other.handle);
                         SetActiveWindow(gui.requested_focus_.load());
-                        DestroyWindow(other);
                     }
-                } else if (message.lParam == 3) {
+                    break;
+                }
+                case Probe::set_modifiers:
                     gui.keyboard_state_ok_.store(false);
                     if (GetKeyboardState(gui.saved_keyboard_.data())) {
                         auto keys = gui.saved_keyboard_;
@@ -649,9 +657,11 @@ private:
                         if (modifiers & Modifier::alt) { keys[VK_MENU] |= 0x80; keys[VK_LMENU] |= 0x80; }
                         gui.keyboard_state_ok_.store(SetKeyboardState(keys.data()) != FALSE);
                     }
-                } else if (message.lParam == 4) {
+                    break;
+                case Probe::restore_modifiers:
                     gui.keyboard_state_ok_.store(SetKeyboardState(gui.saved_keyboard_.data()) != FALSE);
-                } else if (message.lParam == 5) {
+                    break;
+                case Probe::check_ime: {
                     // IMM checks thread ownership. Querying these HWNDs from
                     // the test thread could return null even with IME enabled.
                     gui.ime_probe_thread_.store(GetCurrentThreadId());
@@ -665,7 +675,9 @@ private:
                     for (auto child = GetWindow(gui.window, GW_CHILD); child; child = GetWindow(child, GW_HWNDNEXT)) {
                         inspect(child);
                     }
-                } else if (message.lParam == 6) {
+                    break;
+                }
+                case Probe::modal_loop: {
                     // Like move/size/menu loops, this dispatches window messages
                     // without waiting on the product's state-notification event.
                     SetEvent(gui.modal_entered_.get());
@@ -686,7 +698,9 @@ private:
                         }
                         if (gui.modal_failed_.load()) { break; }
                     }
-                } else if (message.lParam == 7) {
+                    break;
+                }
+                case Probe::destroy_on_notify: {
                     // Wake only for newly posted messages until the product's
                     // notification is queued behind this one, bounded.
                     const auto deadline = std::chrono::steady_clock::now() + hang_budget(5s);
@@ -705,6 +719,8 @@ private:
                             break;
                         }
                     }
+                    break;
+                }
                 }
                 gui.observed_focus_.store(GetFocus());
                 gui.observed_active_.store(GetActiveWindow());
@@ -716,6 +732,34 @@ private:
     }
 };
 
+struct ControlFontDc {
+    HWND control{};
+    HDC dc{};
+    HGDIOBJ previous{};
+
+    ControlFontDc(const Gui& gui, int id, const char* kind)
+    {
+        control = GetDlgItem(gui.window, id);
+        if (!control) { throw std::runtime_error(std::string("The ") + kind + " control is missing"); }
+        const auto font = reinterpret_cast<HFONT>(Gui::send(control, WM_GETFONT));
+        if (!font) { throw std::runtime_error(std::string("The ") + kind + " control has no font"); }
+        dc = GetDC(control);
+        if (!dc) { throw std::runtime_error(std::string("Cannot measure the ") + kind + " control"); }
+        previous = SelectObject(dc, font);
+        if (!previous || previous == HGDI_ERROR) {
+            ReleaseDC(control, dc);
+            throw std::runtime_error(std::string("Cannot select the ") + kind + " control font");
+        }
+    }
+    ~ControlFontDc()
+    {
+        SelectObject(dc, previous);
+        ReleaseDC(control, dc);
+    }
+    ControlFontDc(const ControlFontDc&) = delete;
+    ControlFontDc& operator=(const ControlFontDc&) = delete;
+};
+
 std::wstring source(TempFile& file, std::size_t frames = 1000)
 {
     return file.write(wave({pcm16(2, 48000), pcm16_ramp(2, frames, 0x1234)}));
@@ -723,24 +767,13 @@ std::wstring source(TempFile& file, std::size_t frames = 1000)
 
 std::wstring playlist_file(TempFile& file, std::initializer_list<std::wstring_view> paths, bool excluded = false)
 {
-    std::wstring text;
-    for (const auto path : paths) { text += path; text += L"\r\n"; }
-    if (excluded) { text += L"relative.wav\r\n"; }
-    const auto bytes = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
-        nullptr, 0, nullptr, nullptr);
-    if (bytes == 0 && !text.empty()) { throw std::runtime_error("Cannot encode the GUI playlist fixture"); }
-    Bytes encoded(static_cast<std::size_t>(bytes));
-    if (bytes && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()),
-        reinterpret_cast<char*>(encoded.data()), bytes, nullptr, nullptr)) {
-        throw std::runtime_error("Cannot encode the GUI playlist fixture");
-    }
-    return file.write(encoded);
+    return file.write_playlist(paths, {}, excluded ? "relative.wav\r\n" : "", "\r\n");
 }
 
 void check_playlist_pcm(const std::vector<MockAsio::Block>& blocks, const Bytes& expected)
 {
-    expect_true("playlist PCM capture covers every source frame", blocks.size() * GuiDriver::frames * 4 >= expected.size());
-    check_pcm16_capture(blocks, GuiDriver::frames, expected);
+    expect_true("playlist PCM capture covers every source frame", blocks.size() * ControllerDriver::block * 4 >= expected.size());
+    check_pcm16_capture(blocks, ControllerDriver::block, expected);
 }
 
 void test_message_failure_diagnostic()
@@ -956,13 +989,13 @@ void test_reused_text_storage()
     check(L"Output: not configured");
     ui::device_text(text, snapshot);
     check(L"Device: NO DEVICE");
-    if (FAILED(CLSIDFromString(selected_text, &snapshot.selected_device))) {
+    if (FAILED(CLSIDFromString(selected_clsid, &snapshot.selected_device))) {
         throw std::runtime_error("Cannot parse the text fixture CLSID");
     }
     snapshot.device_available = true;
     snapshot.device_name.assign(600, L'\u97f3');
     ui::device_text(text, snapshot);
-    check(L"Device: " + snapshot.device_name + L" " + selected_text);
+    check(L"Device: " + snapshot.device_name + L" " + selected_clsid);
     snapshot.device_name = L"Studio";
     snapshot.output_pair = 17;
     snapshot.state = wavplay::control::PlaybackState::playing;
@@ -972,7 +1005,7 @@ void test_reused_text_storage()
         ui::playback_time_text(text, second, 3601, 1);
         check(std::format(L"Time: 0:{:02} / 1:00:01", second));
         ui::device_text(text, snapshot);
-        check(L"Device: Studio " + std::wstring(selected_text));
+        check(L"Device: Studio " + std::wstring(selected_clsid));
         ui::output_text(text, snapshot);
         check(L"Output: 17 / 18 (configured)");
         ui::buffer_text(text, snapshot);
@@ -994,12 +1027,7 @@ void test_reused_text_storage()
 void test_control_text_storage_reuse()
 {
     ui::PlayerControls controls;
-    struct ParentWindow {
-        HWND handle{CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
-            0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr)};
-        ~ParentWindow() { if (handle) { DestroyWindow(handle); } }
-    } parent; // Destroy the child windows before controls releases their font.
-    if (!parent.handle) { throw std::runtime_error("Cannot create the text storage fixture window"); }
+    PopupStaticWindow parent("Cannot create the text storage fixture window"); // Destroy child windows before controls releases their font.
     controls.create(parent.handle, {});
     const auto label = controls.child(ui::control_id::time);
     struct Probe {
@@ -1022,11 +1050,7 @@ void test_control_text_storage_reuse()
         HWND window;
         ~RemoveProbe() { RemoveWindowSubclass(window, Probe::procedure, 2); }
     } remove_probe{label}; // The subclass never outlives its stack context.
-    const auto shown = [&] {
-        std::array<wchar_t, 1024> value{};
-        const auto size = GetWindowTextW(label, value.data(), static_cast<int>(value.size()));
-        return std::wstring(value.data(), static_cast<std::size_t>(size));
-    };
+    const auto shown = [&] { return window_text(label); };
     std::wstring text(180, L'A');
     text.reserve(512);
     const auto* const first_storage = text.data();
@@ -1189,11 +1213,10 @@ void test_changed_label_redraw()
     for (const auto* font : {&system, &proportional, &fixed, &slanted}) {
         Canvas complete(414, 50), redrawn(414, 50), changed(414, 50);
         const auto extent = [&](std::wstring_view text) {
-            const auto original = SelectObject(changed.dc(), font->handle);
+            const SelectedObject selected_font(changed.dc(), font->handle);
             SIZE size{};
             const bool measured = text.empty() ||
                 GetTextExtentPoint32W(changed.dc(), text.data(), static_cast<int>(text.size()), &size);
-            SelectObject(changed.dc(), original);
             expect_true("the label test measures its text", measured);
             return size.cx;
         };
@@ -1232,11 +1255,13 @@ void test_changed_label_redraw()
     // The update of a new second in the system font: three characters of
     // nineteen, wherever the digits have one width.
     Canvas second(414, 50);
-    const auto original = SelectObject(second.dc(), system.handle);
     SIZE one{}, two{}, whole{}, part{};
-    const bool measured = GetTextExtentPoint32W(second.dc(), L"1", 1, &one) && GetTextExtentPoint32W(second.dc(), L"2", 1, &two) &&
-        GetTextExtentPoint32W(second.dc(), L"Time: 0:02 / 0:04", 17, &whole) && GetTextExtentPoint32W(second.dc(), L"02 ", 3, &part);
-    SelectObject(second.dc(), original);
+    bool measured{};
+    {
+        const SelectedObject selected_font(second.dc(), system.handle);
+        measured = GetTextExtentPoint32W(second.dc(), L"1", 1, &one) && GetTextExtentPoint32W(second.dc(), L"2", 1, &two) &&
+            GetTextExtentPoint32W(second.dc(), L"Time: 0:02 / 0:04", 17, &whole) && GetTextExtentPoint32W(second.dc(), L"02 ", 3, &part);
+    }
     expect_true("the system font measures a time text", measured);
     if (one.cx == two.cx) {
         expect_true("a new second redraws its characters",
@@ -1402,11 +1427,7 @@ void test_time_field_redraws_on_screen()
     for (const auto expected : label_texts) {
         if (expected == L"Time: --:-- / --:--" || expected.empty()) { continue; } // The initial text; never shown later.
         text = expected;
-        const bool same = [&] {
-            std::array<wchar_t, 64> current{};
-            return std::wstring_view(current.data(), static_cast<std::size_t>(
-                GetWindowTextW(time, current.data(), static_cast<int>(current.size())))) == expected;
-        }();
+        const bool same = window_text(time) == expected;
         const auto before = ControlsWindow::shown(time);
         window.controls.text_reuse(ui::control_id::time, text);
         expect_true("a new time text invalidates nothing", !pending());
@@ -1438,20 +1459,18 @@ void test_time_field_redraws_on_screen()
 void test_single_track_timing()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     Gui gui(driver, source(file, 48000 * 4), SW_HIDE, 1000ms);
     gui.settled(L"Stopped");
     expect_true("loaded single track shows its duration before playback",
         gui.text(ui::control_id::time) == L"Time: 0:00 / 0:04");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     for (unsigned i = 0; i < 100; ++i) { driver.pulse(); }
     gui.click(ui::control_id::play_pause);
     gui.settled(L"Paused", &driver);
     expect_true("pausing in source-independent start silence retains zero elapsed time",
         gui.text(ui::control_id::time) == L"Time: 0:00 / 0:04");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     for (unsigned i = 0; i < 2100; ++i) { driver.pulse(); }
     gui.wait_until([&] { return gui.text(ui::control_id::time) == L"Time: 0:01 / 0:04"; },
         "live single-track elapsed time excluding resumed start silence");
@@ -1463,8 +1482,7 @@ void test_single_track_timing()
     gui.settled(L"Stopped");
     expect_true("Stop resets elapsed time and retains the duration",
         gui.text(ui::control_id::time) == L"Time: 0:00 / 0:04");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     gui.play_to_end(driver);
     expect_true("natural completion displays the complete duration",
         gui.text(ui::control_id::time) == L"Time: 0:04 / 0:04");
@@ -1479,20 +1497,18 @@ void test_playlist_timing_selection_and_refusal()
     const auto first_path = source(first, 48000 * 4);
     const std::wstring second_path = second.write(wave({pcm16(2, 44100), pcm16_ramp(2, 44100 * 2)}));
     const std::wstring rejected_path = incompatible.write(wave({pcm24(2, 44100), pcm24_ramp(2, 44100)}));
-    GuiDriver driver;
-    Gui gui(driver, {}, SW_HIDE, 0ms, {}, false, playlist_file(playlist, {first_path, second_path, rejected_path}));
+    ControllerDriver driver;
+    Gui gui(driver, {.playlist_path = playlist_file(playlist, {first_path, second_path, rejected_path})});
     gui.settled(L"Stopped");
     expect_true("unselected playlist has no invented duration",
         gui.text(ui::control_id::time) == L"Time: --:-- / --:--");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     for (unsigned i = 0; i < 200; ++i) { driver.pulse(); }
     gui.select_track(1);
     gui.wait_until([&] { return gui.text(ui::control_id::file) == second_path; }, "selection during timed playback");
     expect_true("selection leaves the playing track's timing unchanged",
         gui.text(ui::control_id::time) == L"Time: 0:00 / 0:04");
-    for (unsigned i = 0; i < 1000; ++i) { driver.pulse(); }
-    wavplay::playback::wake_playback_control();
+    pulse_and_wake(driver, 1000);
     gui.wait_until([&] { return gui.text(ui::control_id::time) == L"Time: 0:01 / 0:04"; },
         "progress after a separate selection");
     expect_true("same-track progress preserves the user's separately selected path",
@@ -1502,9 +1518,8 @@ void test_playlist_timing_selection_and_refusal()
     gui.settled(L"Stopped");
     expect_true("Stop adopts the selected track's own rate and duration",
         gui.text(ui::control_id::time) == L"Time: 0:00 / 0:02");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
-    gui.settled(L"Stopped", &driver, GuiDriver::run_pulses);
+    gui.start_playing();
+    gui.settled(L"Stopped", &driver, run_pulses);
     gui.wait_until([&] { return gui.selected_track() == 2; }, "timed refused-track selection");
     expect_true("refused track begins at zero with its own duration",
         gui.text(ui::control_id::time) == L"Time: 0:00 / 0:01");
@@ -1536,9 +1551,8 @@ void test_playlist_display_and_continuous_playback()
     expect("long Unicode GUI audio can be created", CopyFileW(last.write(wave({pcm16(2, 48000), c})),
         last_path.c_str(), TRUE), TRUE);
     expect_true("GUI fixture exceeds the legacy path limit", last_path.size() > MAX_PATH);
-    GuiDriver driver;
-    Gui gui(driver, {}, SW_HIDE, 0ms, {}, false,
-        playlist_file(playlist, {first_path, second_path, first_path, last_path}, true));
+    ControllerDriver driver;
+    Gui gui(driver, {.playlist_path = playlist_file(playlist, {first_path, second_path, first_path, last_path}, true)});
     // Play starts disabled and is enabled after the first list and its
     // horizontal extent have been rendered. Wait for that transition before
     // the first synchronous status read on the UI thread.
@@ -1575,7 +1589,7 @@ void test_playlist_display_and_continuous_playback()
     (void)playlist_file(playlist, {last_path}); // Startup snapshot is immutable.
     gui.key(VK_SPACE, ui::control_id::playlist);
     gui.settled(L"Playing");
-    gui.settled(L"Stopped", &driver, GuiDriver::run_pulses);
+    gui.settled(L"Stopped", &driver, run_pulses);
     gui.wait_until([&] { return gui.selected_track() == 3; }, "playlist final selection");
     expect("whole same-rate playlist uses one ASIO start", driver.starts, 1);
     expect("whole same-rate playlist uses one capture", driver.captures.size(), 1);
@@ -1597,7 +1611,7 @@ void test_playlist_display_and_continuous_playback()
     expect_true("EOF Stop clears the retained nonzero position", !gui.enabled(ui::control_id::stop));
     gui.key(VK_SPACE, ui::control_id::playlist);
     gui.settled(L"Playing");
-    gui.settled(L"Stopped", &driver, GuiDriver::run_pulses);
+    gui.settled(L"Stopped", &driver, run_pulses);
     expect("Play after EOF Stop starts one new run", driver.starts, 2);
     expect("Play after EOF Stop records the new completed run", driver.captures.size(), 2);
     check_playlist_pcm(driver.captures.at(1), c.payload);
@@ -1614,8 +1628,8 @@ void test_playlist_selection_and_transport()
     const auto c = pcm16_ramp(2, 4099, 0x6000);
     const std::wstring second_path = second.write(wave({pcm16(2, 48000), b}));
     const std::wstring last_path = last.write(wave({pcm16(2, 48000), c}));
-    GuiDriver driver;
-    Gui gui(driver, {}, SW_SHOWNORMAL, 0ms, {}, false, playlist_file(playlist, {first_path, second_path, last_path}));
+    ControllerDriver driver;
+    Gui gui(driver, {.show_command = SW_SHOWNORMAL, .playlist_path = playlist_file(playlist, {first_path, second_path, last_path})});
     gui.settled(L"Stopped");
     gui.select_track(1);
     gui.wait_until([&] { return gui.text(ui::control_id::file) == second_path; }, "clicked playlist selection");
@@ -1640,7 +1654,7 @@ void test_playlist_selection_and_transport()
     expect("double-click starts the selected track", driver.starts, 3);
     gui.select_track(0);
     gui.wait_until([&] { return gui.text(ui::control_id::file) == first_path; }, "manual selection during final track");
-    gui.settled(L"Stopped", &driver, GuiDriver::run_pulses);
+    gui.settled(L"Stopped", &driver, run_pulses);
     expect("EOF selects the completed track instead of retaining a different highlighted row", gui.selected_track(), 2);
     expect("selection produces only explicitly requested starts", driver.captures.size(), 3);
     expect_true("Stop followed by Play restarts at the selected source's first frame",
@@ -1659,12 +1673,11 @@ void test_playlist_next_refusal()
     const std::wstring first_path = first.write(wave({pcm16(2, 48000), a}));
     const std::wstring rejected_path = incompatible.write(wave({pcm24(2, 48000), pcm24_ramp(2, 127)}));
     const std::wstring last_path = last.write(wave({pcm16(2, 48000), c}));
-    GuiDriver driver;
-    Gui gui(driver, {}, SW_HIDE, 0ms, {}, false, playlist_file(playlist, {first_path, rejected_path, last_path}));
+    ControllerDriver driver;
+    Gui gui(driver, {.playlist_path = playlist_file(playlist, {first_path, rejected_path, last_path})});
     gui.settled(L"Stopped");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
-    gui.settled(L"Stopped", &driver, GuiDriver::run_pulses);
+    gui.start_playing();
+    gui.settled(L"Stopped", &driver, run_pulses);
     gui.wait_until([&] { return gui.selected_track() == 1; }, "refused next track selection");
     expect_true("next-track refusal shows its path and a recoverable reason",
         gui.text(ui::control_id::file) == rejected_path && !gui.text(ui::control_id::error).empty());
@@ -1672,7 +1685,7 @@ void test_playlist_next_refusal()
     check_playlist_pcm(driver.captures.at(0), a.payload);
     gui.select_track(2, true);
     gui.settled(L"Playing");
-    gui.settled(L"Stopped", &driver, GuiDriver::run_pulses);
+    gui.settled(L"Stopped", &driver, run_pulses);
     expect_true("explicitly selecting a playable track clears the refusal", gui.text(ui::control_id::error).empty());
     check_playlist_pcm(driver.captures.at(1), c.payload);
     gui.request_close();
@@ -1684,9 +1697,9 @@ void test_playlist_empty_and_invalid_utf8()
 {
     for (const bool invalid : {false, true}) {
         TempFile playlist;
-        GuiDriver driver;
+        ControllerDriver driver;
         const auto path = playlist.write(invalid ? Bytes{'#', 'x', '\n', 0xc3, 0x28} : Bytes{});
-        Gui gui(driver, {}, SW_HIDE, 0ms, {}, false, path);
+        Gui gui(driver, {.playlist_path = path});
         gui.state(invalid ? L"Error" : L"Stopped");
         expect("an empty or invalid playlist publishes no rows",
             Gui::send(GetDlgItem(gui.window, ui::control_id::playlist), LB_GETCOUNT), 0);
@@ -1702,7 +1715,7 @@ void test_arguments()
 {
     const std::wstring_view valid[]{L"--wav", L"C:\\music with spaces\\日本語.wav"};
     const auto options = ui::parse_player_options(valid);
-    expect("GUI argument parser retains Unicode and spaces", static_cast<int>(options.path == valid[1]), 1);
+    expect_true("GUI argument parser retains Unicode and spaces", options.path == valid[1]);
     expect("GUI command line leaves device selection to settings.ini", IsEqualCLSID(options.driver, CLSID{}), TRUE);
     const auto reject = [](std::initializer_list<std::wstring_view> args) {
         expect_throw<std::invalid_argument>("invalid GUI command line is rejected", [&] {
@@ -1714,18 +1727,18 @@ void test_arguments()
         std::filesystem::path(ui::executable_playlist_path()).parent_path() ==
         std::filesystem::path(ui::executable_settings_path()).parent_path() &&
         std::filesystem::path(ui::executable_playlist_path()).filename() == L"playlist.txt");
-    reject({L"--driver", selected_text});
+    reject({L"--driver", selected_clsid});
     reject({L"--wav"});
     reject({L"--wav", L""});
     reject({L"--wav", L"file.wav", L"--wav", L"second.wav"});
     reject({L"--unknown", L"file.wav"});
-    reject({L"--driver", selected_text, L"--wav", L"file.wav"});
-    reject({L"--driver", selected_text, L"--wav"});
-    reject({L"--driver", selected_text, L"--wav", L""});
+    reject({L"--driver", selected_clsid, L"--wav", L"file.wav"});
+    reject({L"--driver", selected_clsid, L"--wav"});
+    reject({L"--driver", selected_clsid, L"--wav", L""});
     reject({L"--driver", L"not-a-clsid", L"--wav", L"file.wav"});
-    reject({L"--driver", selected_text, L"--wav", L"file.wav", L"--wav", L"second.wav"});
-    reject({L"--driver", selected_text, L"--driver", selected_text, L"--wav", L"file.wav"});
-    reject({L"--driver", selected_text, L"--wav", L"file.wav", L"--unknown"});
+    reject({L"--driver", selected_clsid, L"--wav", L"file.wav", L"--wav", L"second.wav"});
+    reject({L"--driver", selected_clsid, L"--driver", selected_clsid, L"--wav", L"file.wav"});
+    reject({L"--driver", selected_clsid, L"--wav", L"file.wav", L"--unknown"});
 }
 
 // The product takes its arguments from the CRT's wide argv, which differs from
@@ -1734,10 +1747,6 @@ void test_arguments()
 // reports what parse_player_options made of it (run_player_options_child).
 void test_command_line_quoting()
 {
-    std::wstring executable(32768, L'\0');
-    const auto length = GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
-    if (!length || length >= executable.size()) { wavplay::core::throw_last_error("GetModuleFileNameW(argv test)"); }
-    executable.resize(length);
     struct Case {
         std::wstring_view command_line;
         std::optional<std::wstring_view> path; // nullopt: rejected as an argument error.
@@ -1756,37 +1765,28 @@ void test_command_line_quoting()
     };
     for (std::size_t index = 0; index < std::size(cases); ++index) {
         const auto& item = cases[index];
-        std::wstring command = L'"' + executable + L"\" --player-options-child ";
+        std::wstring arguments = L"--player-options-child ";
         if (item.path) {
-            for (const auto unit : *item.path) { command += std::format(L"{:04x}", static_cast<unsigned>(unit)); }
+            for (const auto unit : *item.path) { arguments += std::format(L"{:04x}", static_cast<unsigned>(unit)); }
         } else {
-            command += L'-';
+            arguments += L'-';
         }
-        command += L' ';
-        command += item.command_line;
-        STARTUPINFOW startup{sizeof(startup)};
-        PROCESS_INFORMATION created{};
-        if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                nullptr, nullptr, &startup, &created)) {
-            wavplay::core::throw_last_error("CreateProcessW(argv test)");
-        }
-        const wavplay::core::UniqueHandle process(created.hProcess), thread(created.hThread);
-        if (WaitForSingleObject(process.get(), static_cast<DWORD>(hang_budget(5s).count())) != WAIT_OBJECT_0) {
-            (void)TerminateProcess(process.get(), 2);
+        arguments += L' ';
+        arguments += item.command_line;
+        const auto child = run_own_child(arguments, hang_budget(5s));
+        if (child.timed_out) {
             fail("argv child did not exit in case " + std::to_string(index));
         }
-        DWORD code{};
-        expect_true("argv child exit code can be read", GetExitCodeProcess(process.get(), &code) != FALSE);
         expect("CRT argv yields the expected --wav path, or an argument error, in case " + std::to_string(index),
-            code, item.path ? DWORD{0} : DWORD{3});
+            child.exit_code, item.path ? 0ul : 3ul);
     }
 }
 
 void test_error_messages()
 {
-    expect("empty exception has no diagnostic", static_cast<int>(ui::exception_message({}).empty()), 1);
+    expect_true("empty exception has no diagnostic", ui::exception_message({}).empty());
     const auto unicode = ui::exception_message(std::make_exception_ptr(std::runtime_error("日本語のエラー")));
-    expect("UTF-8 exception text remains Unicode", static_cast<int>(unicode == L"日本語のエラー"), 1);
+    expect_true("UTF-8 exception text remains Unicode", unicode == L"日本語のエラー");
     // Text that is not UTF-8 (it starts with a continuation byte) falls back to
     // the ANSI code page, which decodes these bytes.
     constexpr char narrow[] = "\x93\xfa\x96\x7b";
@@ -1807,11 +1807,9 @@ void test_error_messages()
     }
     const auto error = ui::exception_message(std::make_exception_ptr(
         std::system_error(ERROR_FILE_NOT_FOUND, std::system_category(), "Open WAV")));
-    expect("Windows error description uses the wide system message",
-        static_cast<int>(error.find(expected) != std::wstring::npos), 1);
+    expect_true("Windows error description uses the wide system message", error.find(expected) != std::wstring::npos);
     const auto unknown = ui::exception_message(std::make_exception_ptr(17));
-    expect("non-standard exception remains understandable",
-        static_cast<int>(unknown == L"Unexpected application failure."), 1);
+    expect_true("non-standard exception remains understandable", unknown == L"Unexpected application failure.");
 
     // A cause attached by std::throw_with_nested follows on its own line and is
     // formatted like the outer error, so a system_error keeps the wide text.
@@ -1865,13 +1863,18 @@ void test_error_messages()
     expect_true("a refusal shows its own reason", ui::error_text(field) == L"Unsupported ASIO buffer size: requested=8");
 }
 
+std::string device_ini(std::string_view body)
+{
+    return "[Device." + std::string(selected_clsid_narrow) + "]\n" + std::string(body);
+}
+
 void test_tab_enter_mnemonics_and_modifiers()
 {
     TempFile file;
     const auto path = source(file);
-    GuiDriver driver;
+    ControllerDriver driver;
     Gui gui(driver, path, SW_SHOWNORMAL);
-    const auto settled = [&](const char* operation, std::wstring_view state, GuiDriver* clock = nullptr) {
+    const auto settled = [&](const char* operation, std::wstring_view state, ControllerDriver* clock = nullptr) {
         try { gui.settled(state, clock); }
         catch (const std::exception& error) { throw std::runtime_error(std::string(operation) + ": " + error.what()); }
     };
@@ -1881,11 +1884,11 @@ void test_tab_enter_mnemonics_and_modifiers()
     // Use the real top-level transition; let the product choose the child focus.
     gui.reactivate();
     (void)gui.require_keyboard_focus("keyboard navigation activation");
-    expect("file control contains only the actual path", static_cast<int>(gui.text(ui::control_id::file) == path), 1);
+    expect_true("file control contains only the actual path", gui.text(ui::control_id::file) == path);
     for (const auto id : {ui::control_id::buffer, ui::control_id::file, ui::control_id::error}) {
         const auto style = GetWindowLongPtrW(GetDlgItem(gui.window, id), GWL_STYLE);
-        expect("read-only text can be reached with Tab", static_cast<int>((style & WS_TABSTOP) != 0), 1);
-        expect("read-only text cannot be edited", static_cast<int>((style & ES_READONLY) != 0), 1);
+        expect_true("read-only text can be reached with Tab", (style & WS_TABSTOP) != 0);
+        expect_true("read-only text cannot be edited", (style & ES_READONLY) != 0);
     }
     gui.mnemonic(L'b');
     expect("Alt+B reaches the buffer diagnostics", GetDlgCtrlID(gui.focused_window()), ui::control_id::buffer);
@@ -1900,8 +1903,7 @@ void test_tab_enter_mnemonics_and_modifiers()
     gui.drain_input();
     expect("Tab reaches Play from the file", GetDlgCtrlID(gui.focused_window()), ui::control_id::play_pause);
     gui.modified_key(VK_TAB, Gui::shift);
-    expect("Shift+Tab returns to the file", static_cast<int>(gui.focused_window() ==
-        GetDlgItem(gui.window, ui::control_id::file)), 1);
+    expect_true("Shift+Tab returns to the file", gui.focused_window() == GetDlgItem(gui.window, ui::control_id::file));
     gui.mnemonic(L'p');
     settled("Alt+P from the file", L"Playing");
     for (const auto modifier : {Gui::control, Gui::shift, Gui::alt}) {
@@ -1912,8 +1914,7 @@ void test_tab_enter_mnemonics_and_modifiers()
     gui.focus(ui::control_id::play_pause);
     gui.focused_key(VK_TAB);
     gui.drain_input();
-    expect("Tab reaches Stop while playing", static_cast<int>(gui.focused_window() ==
-        GetDlgItem(gui.window, ui::control_id::stop)), 1);
+    expect_true("Tab reaches Stop while playing", gui.focused_window() == GetDlgItem(gui.window, ui::control_id::stop));
     gui.focused_key(VK_RETURN);
     settled("Enter on Stop", L"Stopped");
     gui.focus(ui::control_id::play_pause);
@@ -1926,8 +1927,8 @@ void test_tab_enter_mnemonics_and_modifiers()
     gui.focus(ui::control_id::play_pause);
     gui.focused_key(VK_TAB);
     gui.drain_input();
-    expect("Tab skips disabled Stop and reaches the error text", static_cast<int>(gui.focused_window() ==
-        GetDlgItem(gui.window, ui::control_id::error)), 1);
+    expect_true("Tab skips disabled Stop and reaches the error text",
+        gui.focused_window() == GetDlgItem(gui.window, ui::control_id::error));
     gui.request_close();
     expect("keyboard navigation exits successfully", gui.finish(), 0);
     expect("mnemonics and Enter start only the requested runs", driver.starts, 2);
@@ -1937,7 +1938,7 @@ void test_tab_enter_mnemonics_and_modifiers()
 void test_command_sources()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     CallGate start;
     driver.on_call = [&](MockAsio::Call call) { if (call == MockAsio::Call::start) { start.block(); } };
     Gui gui(driver, source(file));
@@ -1951,7 +1952,7 @@ void test_command_sources()
         reinterpret_cast<LPARAM>(GetDlgItem(gui.window, ui::control_id::play_pause)));
     gui.click(ui::control_id::stop); // Disabled controls cannot issue a command.
     gui.state(L"Stopped");
-    expect("unrelated notifications never enqueue playback", static_cast<int>(gui.enabled(ui::control_id::play_pause)), 1);
+    expect_true("unrelated notifications never enqueue playback", gui.enabled(ui::control_id::play_pause));
     (void)Gui::send(GetDlgItem(gui.window, ui::control_id::play_pause), BM_CLICK);
     start.wait();
     start.open();
@@ -1979,10 +1980,42 @@ void check_control_bounds(HWND window)
         RECT bounds{};
         if (!GetWindowRect(child, &bounds)) { throw std::runtime_error("Cannot query a player control rectangle"); }
         MapWindowPoints(nullptr, window, reinterpret_cast<POINT*>(&bounds), 2);
-        expect("control has positive dimensions", static_cast<int>(bounds.right > bounds.left && bounds.bottom > bounds.top), 1);
-        expect("control fits inside the client area", static_cast<int>(bounds.left >= 0 && bounds.top >= 0 &&
-            bounds.right <= client.right && bounds.bottom <= client.bottom), 1);
+        expect_true("control has positive dimensions", bounds.right > bounds.left && bounds.bottom > bounds.top);
+        expect_true("control fits inside the client area",
+            bounds.left >= 0 && bounds.top >= 0 && bounds.right <= client.right && bounds.bottom <= client.bottom);
     }
+}
+
+RECT send_dpi_change(HWND window, UINT dpi)
+{
+    RECT bounds{};
+    if (!GetWindowRect(window, &bounds)) { throw std::runtime_error("Cannot query the player rectangle"); }
+    bounds.right = bounds.left + MulDiv(760, static_cast<int>(dpi), 96);
+    bounds.bottom = bounds.top + MulDiv(700, static_cast<int>(dpi), 96);
+    (void)Gui::send(window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&bounds));
+    return bounds;
+}
+
+void resize_to_minimum(HWND window)
+{
+    MINMAXINFO limits{};
+    (void)Gui::send(window, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&limits));
+    if (!SetWindowPos(window, nullptr, 0, 0, limits.ptMinTrackSize.x, limits.ptMinTrackSize.y,
+        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) {
+        throw std::runtime_error("Cannot resize the player to its minimum dimensions");
+    }
+}
+
+void expect_button_font_matches_dpi(HWND window, UINT dpi, const char* context)
+{
+    NONCLIENTMETRICSW metrics{sizeof(metrics)};
+    if (!SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi)) {
+        throw std::runtime_error(std::string("Cannot query the system font for ") + context);
+    }
+    const auto font = reinterpret_cast<HFONT>(Gui::send(GetDlgItem(window, ui::control_id::play_pause), WM_GETFONT));
+    LOGFONTW actual{};
+    expect(std::string(context) + " keeps a valid font", GetObjectW(font, sizeof(actual), &actual), sizeof(actual));
+    expect(std::string(context) + " follows the target DPI", actual.lfHeight, metrics.lfMessageFont.lfHeight);
 }
 
 void test_dpi_settings_and_resources()
@@ -1993,47 +2026,22 @@ void test_dpi_settings_and_resources()
     DWORD baseline_gdi{}, baseline_user{};
     // The first pass warms up registered classes and Windows' shared caches.
     for (unsigned iteration = 0; iteration < 4; ++iteration) {
-        GuiDriver driver;
+        ControllerDriver driver;
         {
             Gui gui(driver, path);
             gui.settled(L"Stopped");
             const auto actual_dpi = GetDpiForWindow(gui.window);
             for (const UINT dpi : {actual_dpi, 144u, 192u, actual_dpi}) {
-                RECT bounds{};
-                if (!GetWindowRect(gui.window, &bounds)) { throw std::runtime_error("Cannot query the player rectangle"); }
-                bounds.right = bounds.left + MulDiv(760, static_cast<int>(dpi), 96);
-                bounds.bottom = bounds.top + MulDiv(700, static_cast<int>(dpi), 96);
-                (void)Gui::send(gui.window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&bounds));
-                NONCLIENTMETRICSW metrics{sizeof(metrics)};
-                if (!SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi)) {
-                    throw std::runtime_error("Cannot query the independent system font");
-                }
-                const auto font = reinterpret_cast<HFONT>(Gui::send(
-                    GetDlgItem(gui.window, ui::control_id::play_pause), WM_GETFONT));
-                LOGFONTW actual{};
-                expect("button has a valid system font", GetObjectW(font, sizeof(actual), &actual), sizeof(actual));
-                expect("button font follows DPI and system settings", actual.lfHeight, metrics.lfMessageFont.lfHeight);
+                (void)send_dpi_change(gui.window, dpi);
+                expect_button_font_matches_dpi(gui.window, dpi, "DPI change");
                 check_control_bounds(gui.window);
-                MINMAXINFO limits{};
-                (void)Gui::send(gui.window, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&limits));
-                if (!SetWindowPos(gui.window, nullptr, 0, 0, limits.ptMinTrackSize.x, limits.ptMinTrackSize.y,
-                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) {
-                    throw std::runtime_error("Cannot resize the player to its minimum dimensions");
-                }
+                resize_to_minimum(gui.window);
                 check_control_bounds(gui.window);
             }
             // A synthetic DPI message does not change GetDpiForWindow. Test
             // settings notifications only after returning to the actual DPI.
             (void)Gui::send(gui.window, WM_SETTINGCHANGE, SPI_SETNONCLIENTMETRICS);
-            NONCLIENTMETRICSW metrics{sizeof(metrics)};
-            if (!SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, actual_dpi)) {
-                throw std::runtime_error("Cannot query the system font after a settings notification");
-            }
-            LOGFONTW actual{};
-            const auto font = reinterpret_cast<HFONT>(Gui::send(
-                GetDlgItem(gui.window, ui::control_id::play_pause), WM_GETFONT));
-            expect("settings notification keeps a valid font", GetObjectW(font, sizeof(actual), &actual), sizeof(actual));
-            expect("settings notification follows the actual window DPI", actual.lfHeight, metrics.lfMessageFont.lfHeight);
+            expect_button_font_matches_dpi(gui.window, actual_dpi, "settings notification");
             check_control_bounds(gui.window);
             gui.request_close();
             expect("repeated DPI window exits successfully", gui.finish(), 0);
@@ -2052,7 +2060,7 @@ void test_dpi_settings_and_resources()
 void test_unchanged_settings_and_layout()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     Gui gui(driver, source(file));
     gui.settled(L"Stopped");
     const auto button = GetDlgItem(gui.window, ui::control_id::play_pause);
@@ -2069,12 +2077,8 @@ void test_unchanged_settings_and_layout()
     expect("unchanged settings send no font updates", unchanged.fonts, before.fonts);
     expect("unchanged layout sends no child positioning", unchanged.placements, before.placements);
 
-    RECT bounds{};
-    if (!GetWindowRect(gui.window, &bounds)) { throw std::runtime_error("Cannot query the player rectangle"); }
     const UINT dpi = GetDpiForWindow(gui.window) == 192 ? 144 : 192;
-    bounds.right = bounds.left + MulDiv(760, static_cast<int>(dpi), 96);
-    bounds.bottom = bounds.top + MulDiv(700, static_cast<int>(dpi), 96);
-    (void)Gui::send(gui.window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&bounds));
+    const auto bounds = send_dpi_change(gui.window, dpi);
     const auto changed = gui.control_work();
     expect("a changed DPI still updates all control fonts", changed.fonts - unchanged.fonts, ui::control_id::count);
     expect("a changed DPI still repositions every control", changed.placements - unchanged.placements, ui::control_id::count);
@@ -2092,15 +2096,10 @@ void test_read_only_input_method_scope()
 {
     // Keep a different thread's ordinary window alive. Disabling the whole
     // process would also remove its IME window on an IME-enabled system.
-    struct OtherWindow {
-        HWND handle{CreateWindowExW(0, L"STATIC", L"", WS_POPUP,
-            0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr)};
-        ~OtherWindow() { if (handle) { DestroyWindow(handle); } }
-    } other;
-    if (!other.handle) { throw std::runtime_error("Cannot create the independent IME probe window"); }
+    PopupStaticWindow other("Cannot create the independent IME probe window");
     const auto other_ime = ImmGetDefaultIMEWnd(other.handle);
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     Gui gui(driver, source(file));
     gui.settled(L"Stopped");
     gui.check_no_input_method();
@@ -2121,7 +2120,7 @@ void test_ui_thread_speed_scope()
     // STA, named by the product, then reports its own speed and that of a
     // thread it starts as a driver would; the UI thread is checked meanwhile.
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     CallGate initialization;
     std::optional<ThreadSpeedState> sta_speed, driver_thread_speed;
     ThreadPriorities sta_priorities;
@@ -2164,7 +2163,7 @@ void test_ui_thread_speed_scope()
     initialization.open();
     gui.settled(L"Stopped");
     gui.responsive();
-    expect("the queries on the controller STA and the thread it starts succeed", static_cast<int>(query_failed), 0);
+    expect_true("the queries on the controller STA and the thread it starts succeed", !query_failed);
     expect_priorities("the controller STA preserves inherited priorities", sta_priorities, inherited_priorities);
     expect_true("the controller STA is named", sta_name == L"WAV Player control");
     if (reported) {
@@ -2177,7 +2176,7 @@ void test_ui_thread_speed_scope()
     gui.request_close();
     expect("the QoS-scoped GUI exits successfully", gui.finish(), 0);
     expect_true("closing leaves the process's priority class and power throttling", process_state() == process);
-    expect("the UI thread's query after run_player_window succeeds", static_cast<int>(gui.exit_query_failed()), 0);
+    expect_true("the UI thread's query after run_player_window succeeds", !gui.exit_query_failed());
     expect_priorities("the UI thread exits with its entry priorities", gui.exit_priorities(), gui.entry_priorities());
     if (reported) {
         expect_speed_state("the UI thread returns to the default before run_player_window returns", gui.exit_speed(),
@@ -2189,7 +2188,7 @@ void test_ui_thread_speed_scope()
 void test_state_changes_inside_modal_loop()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     CallGate initialization;
     driver.on_init = [&] { initialization.block(); };
     Gui gui(driver, source(file));
@@ -2214,7 +2213,7 @@ void test_failed_creation_does_not_post_quit()
     });
     MSG message{};
     expect("failed GUI creation leaves no thread quit message", PeekMessageW(&message, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE), FALSE);
-    GuiDriver driver;
+    ControllerDriver driver;
     Gui gui(driver, path);
     gui.settled(L"Stopped");
     gui.request_close();
@@ -2225,7 +2224,7 @@ void test_failed_creation_does_not_post_quit()
 void test_thread_quit(bool fault)
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     CallGate release_call;
     driver.on_release = [&] { release_call.block(); };
     driver.sample_rate = fault ? 44100 : 48000;
@@ -2233,7 +2232,7 @@ void test_thread_quit(bool fault)
     Gui gui(driver, source(file));
     ReleaseGate release{release_call};
     gui.settled(L"Stopped");
-    if (fault) { gui.click(ui::control_id::play_pause); gui.settled(L"Playing"); }
+    if (fault) { gui.start_playing(); }
     gui.quit(42);
     release_call.wait();
     gui.responsive();
@@ -2246,15 +2245,15 @@ void test_thread_quit(bool fault)
 void test_initializing_close()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     CallGate initialization;
     driver.on_init = [&] { initialization.block(); };
     Gui gui(driver, source(file));
     ReleaseGate release{initialization};
     initialization.wait();
     gui.state(L"Initializing");
-    expect("Play is disabled during initialization", static_cast<int>(gui.enabled(ui::control_id::play_pause)), 0);
-    expect("Stop is disabled during initialization", static_cast<int>(gui.enabled(ui::control_id::stop)), 0);
+    expect_true("Play is disabled during initialization", !gui.enabled(ui::control_id::play_pause));
+    expect_true("Stop is disabled during initialization", !gui.enabled(ui::control_id::stop));
     for (unsigned i = 0; i < 40; ++i) {
         gui.click(ui::control_id::play_pause);
         gui.key(VK_SPACE);
@@ -2275,15 +2274,14 @@ void test_initializing_close()
 void test_transport_and_keyboard()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     Gui gui(driver, source(file));
     gui.settled(L"Stopped");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     // Even with a Stop child as the keyboard target, Space is Play/Pause.
     gui.key(VK_SPACE, ui::control_id::stop);
     gui.settled(L"Paused", &driver);
-    expect("paused button offers Play", static_cast<int>(gui.text(ui::control_id::play_pause).find(L"Play") != std::wstring::npos), 1);
+    expect_true("paused button offers Play", gui.text(ui::control_id::play_pause).find(L"Play") != std::wstring::npos);
     for (unsigned i = 0; i < 40; ++i) { gui.key(VK_SPACE, ui::control_id::stop, true); }
     gui.drain_input();
     gui.state(L"Paused");
@@ -2294,22 +2292,21 @@ void test_transport_and_keyboard()
     gui.key(VK_SPACE);
     gui.settled(L"Playing");
     gui.play_to_end(driver);
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     gui.request_close();
     expect("clean GUI exits successfully", gui.finish(), 0);
     expect("GUI Play pause resume Stop EOF replay start count", driver.starts, 4);
     expect("GUI stops every started stream", driver.stops, 4);
-    expect("GUI pause leaves a shorter first run", static_cast<int>(driver.captures.at(0).size() < driver.captures.at(2).size()), 1);
+    expect_true("GUI pause leaves a shorter first run", driver.captures.at(0).size() < driver.captures.at(2).size());
     // The first submitted PCM after Stop and EOF replay is identical.
-    expect("GUI Stop and EOF both replay the first PCM frame", static_cast<int>(driver.captures.at(2).front() == driver.captures.at(3).front()), 1);
+    expect_true("GUI Stop and EOF both replay the first PCM frame", driver.captures.at(2).front() == driver.captures.at(3).front());
     driver.check_closed();
 }
 
 void test_notification_reinitialization()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     CallGate initialization;
     driver.on_init = [&] {
         if (driver.inits == 2) { initialization.block(); }
@@ -2317,8 +2314,7 @@ void test_notification_reinitialization()
     Gui gui(driver, source(file));
     ReleaseGate release{initialization};
     gui.settled(L"Stopped");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     driver.message_notification(kAsioResetRequest, 0, nullptr, nullptr);
     initialization.wait();
     gui.state(L"Reinitializing");
@@ -2335,8 +2331,7 @@ void test_notification_reinitialization()
         gui.text(ui::control_id::buffer).find(L"not allocated") != std::wstring::npos);
     expect_true("GUI clears capabilities from the retired driver",
         gui.text(ui::control_id::buffer).find(L"Capabilities: unavailable") != std::wstring::npos);
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     gui.play_to_end(driver);
     gui.request_close();
     expect("recovered GUI closes successfully", gui.finish(), 0);
@@ -2349,16 +2344,14 @@ void test_notification_reinitialization()
 void test_configured_buffer_display()
 {
     TempFile audio, configuration;
-    constexpr std::string_view text = "[Device.{76543210-89AB-CDEF-8123-456789ABCDEF}]\nBufferSize=96\nStartSilence=0\n";
-    const auto settings_path = configuration.write(Bytes(text.begin(), text.end()));
-    GuiDriver driver;
+    const auto settings_path = configuration.write_text(device_ini("BufferSize=96\nStartSilence=0\n"));
+    ControllerDriver driver;
     driver.buffer_size = {48, 192, 48, 48};
-    Gui gui(driver, source(audio), SW_HIDE, 100ms, settings_path);
+    Gui gui(driver, {.path = source(audio), .start_silence = 100ms, .settings_path = settings_path});
     gui.settled(L"Stopped");
     expect_true("GUI distinguishes requested settings from a verified allocation",
         gui.text(ui::control_id::buffer) == L"Requested: 96 frames\r\nAllocation: not allocated\r\nCapabilities: unavailable");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     const auto actual = gui.text(ui::control_id::buffer);
     expect_true("GUI keeps the requested width beside the verified width", actual.starts_with(L"Requested: 96 frames\r\n"));
     expect_true("GUI shows exact allocated width, confirmed rate and block time",
@@ -2370,8 +2363,7 @@ void test_configured_buffer_display()
     expect_true("GUI identifies the released allocation after Pause",
         gui.text(ui::control_id::buffer).find(L"Last allocation: 96 frames / 2.000 ms at 48000 Hz") != std::wstring::npos);
     driver.buffer_size = {48, 240, 48, 48};
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     expect_true("GUI refreshes the capabilities after Resume",
         gui.text(ui::control_id::buffer).find(L"Max 240; granularity 48") != std::wstring::npos);
     gui.click(ui::control_id::stop);
@@ -2386,11 +2378,11 @@ void test_configured_buffer_display()
 
 void test_rejected_buffer_display()
 {
+    TempFile audio, configuration;
+    const auto audio_path = source(audio);
+    const auto settings_path = configuration.write_text(device_ini("OutputPair=3\nBufferSize=96\nStartSilence=0\n"));
     for (const bool refuse_create : {false, true}) {
-        TempFile audio, configuration;
-        constexpr std::string_view text = "[Device.{76543210-89AB-CDEF-8123-456789ABCDEF}]\nOutputPair=3\nBufferSize=96\nStartSilence=0\n";
-        const auto settings_path = configuration.write(Bytes(text.begin(), text.end()));
-        GuiDriver driver;
+        ControllerDriver driver;
         driver.outputs = 4;
         driver.first_output = 2;
         driver.buffer_size = {32, 256, 64, refuse_create ? 0 : -1};
@@ -2399,7 +2391,7 @@ void test_rejected_buffer_display()
                 if (call == MockAsio::Call::create) { driver.buffer_size = {48, 48, 48, 0}; }
             };
         }
-        Gui gui(driver, source(audio), SW_HIDE, 0ms, settings_path);
+        Gui gui(driver, {.path = audio_path, .settings_path = settings_path});
         gui.settled(L"Stopped");
         gui.click(ui::control_id::play_pause);
         gui.state(L"Error");
@@ -2415,7 +2407,7 @@ void test_rejected_buffer_display()
         expect_true("GUI explains the rejected operation", gui.text(ui::control_id::error).find(refuse_create ?
             L"ASIO createBuffers failed" : L"Unsupported ASIO buffer size") != std::wstring::npos);
         expect("invalid width never starts playback", driver.starts, 0);
-        expect("driver refusal never retries another width", std::count(driver.calls.begin(), driver.calls.end(), MockAsio::Call::create),
+        expect("driver refusal never retries another width", std::ranges::count(driver.calls, MockAsio::Call::create),
             refuse_create ? 1 : 0);
         gui.request_close();
         expect("rejected buffer GUI exits with failure", gui.finish(), 1);
@@ -2425,63 +2417,38 @@ void test_rejected_buffer_display()
 
 void check_output_text_fits(const Gui& gui)
 {
-    const auto output = GetDlgItem(gui.window, ui::control_id::output);
-    if (!output) { throw std::runtime_error("The output control is missing"); }
+    const ControlFontDc font_dc(gui, ui::control_id::output, "output");
     const auto text = gui.text(ui::control_id::output);
-    const auto font = reinterpret_cast<HFONT>(Gui::send(output, WM_GETFONT));
-    if (!font) { throw std::runtime_error("The output control has no font"); }
-    const auto dc = GetDC(output);
-    if (!dc) { throw std::runtime_error("Cannot measure the output control text"); }
-    const auto previous = SelectObject(dc, font);
-    if (!previous || previous == HGDI_ERROR) {
-        ReleaseDC(output, dc);
-        throw std::runtime_error("Cannot select the output control font");
-    }
     SIZE measured{};
-    const auto result = GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()), &measured);
-    SelectObject(dc, previous);
-    ReleaseDC(output, dc);
-    expect("output text can be measured", result, TRUE);
+    expect("output text can be measured",
+        GetTextExtentPoint32W(font_dc.dc, text.c_str(), static_cast<int>(text.size()), &measured), TRUE);
     RECT area{};
-    expect("output control bounds can be read", GetClientRect(output, &area), TRUE);
+    expect("output control bounds can be read", GetClientRect(font_dc.control, &area), TRUE);
     expect_true("the complete output pair remains visible", measured.cx <= area.right && measured.cy <= area.bottom);
 }
 
 void check_readonly_final_line(const Gui& gui, int id)
 {
-    const auto control = GetDlgItem(gui.window, id);
-    if (!control) { throw std::runtime_error("The readonly text control is missing"); }
+    const ControlFontDc font_dc(gui, id, "readonly text");
     const auto text = gui.text(id);
-    const auto font = reinterpret_cast<HFONT>(Gui::send(control, WM_GETFONT));
-    if (!font) { throw std::runtime_error("The readonly text control has no font"); }
-    const auto dc = GetDC(control);
-    if (!dc) { throw std::runtime_error("Cannot measure the readonly text font"); }
-    const auto previous = SelectObject(dc, font);
-    if (!previous || previous == HGDI_ERROR) {
-        ReleaseDC(control, dc);
-        throw std::runtime_error("Cannot select the readonly text font");
-    }
     TEXTMETRICW metrics{};
-    const auto measured = GetTextMetricsW(dc, &metrics);
-    SelectObject(dc, previous);
-    ReleaseDC(control, dc);
-    expect("readonly text font can be measured", measured, TRUE);
+    expect("readonly text font can be measured", GetTextMetricsW(font_dc.dc, &metrics), TRUE);
     RECT visible{};
-    (void)Gui::send(control, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&visible));
+    (void)Gui::send(font_dc.control, EM_GETRECT, 0, reinterpret_cast<LPARAM>(&visible));
     expect_true("each readonly field fits at least one complete text line", visible.bottom - visible.top >= metrics.tmHeight);
     if (!text.empty()) {
         // Hidden, unfocused readonly edits have no visible caret to scroll.
         // Use the same operation as the standard vertical scrollbar instead.
-        (void)Gui::send(control, WM_VSCROLL, SB_BOTTOM);
-        const auto position = Gui::send(control, EM_POSFROMCHAR, text.size() - 1);
+        (void)Gui::send(font_dc.control, WM_VSCROLL, SB_BOTTOM);
+        const auto position = Gui::send(font_dc.control, EM_POSFROMCHAR, text.size() - 1);
         const auto last_line = static_cast<short>(HIWORD(position));
         if (position == -1 || last_line < visible.top || last_line + metrics.tmHeight > visible.bottom) {
             fail("The complete final readonly line is clipped: control=" + std::to_string(id) +
                 ", position=" + std::to_string(position) + ", line_y=" + std::to_string(last_line) +
                 ", visible_top=" + std::to_string(visible.top) + ", visible_bottom=" + std::to_string(visible.bottom) +
                 ", text_height=" + std::to_string(metrics.tmHeight) + ", first_visible_line=" +
-                std::to_string(Gui::send(control, EM_GETFIRSTVISIBLELINE)) + ", final_line=" +
-                std::to_string(Gui::send(control, EM_LINEFROMCHAR, text.size() - 1)));
+                std::to_string(Gui::send(font_dc.control, EM_GETFIRSTVISIBLELINE)) + ", final_line=" +
+                std::to_string(Gui::send(font_dc.control, EM_LINEFROMCHAR, text.size() - 1)));
         }
     }
     expect_true("scrolling preserves the complete readonly text", gui.text(id) == text);
@@ -2490,15 +2457,14 @@ void check_readonly_final_line(const Gui& gui, int id)
 void test_large_buffer_capabilities_display()
 {
     TempFile audio, configuration;
-    const std::string text = "[Device.{76543210-89AB-CDEF-8123-456789ABCDEF}]\nName=" + std::string(400, 'N') +
-        "日本語 DAC\nOutputPair=2147483645\nBufferSize=1\nStartSilence=0\n";
-    const auto settings_path = configuration.write(Bytes(text.begin(), text.end()));
-    GuiDriver driver;
+    const auto settings_path = configuration.write_text(device_ini("Name=" + std::string(400, 'N') +
+        "日本語 DAC\nOutputPair=2147483645\nBufferSize=1\nStartSilence=0\n"));
+    ControllerDriver driver;
     constexpr auto largest = std::numeric_limits<long>::max();
     driver.outputs = largest;
     driver.first_output = largest - 3;
     driver.buffer_size = {largest - 2, largest, largest - 2, 2};
-    Gui gui(driver, source(audio), SW_HIDE, 0ms, settings_path);
+    Gui gui(driver, {.path = source(audio), .settings_path = settings_path});
     gui.settled(L"Stopped");
     expect_true("long device names do not contain or hide the independent output field",
         gui.text(ui::control_id::device).find(L"日本語 DAC") != std::wstring::npos &&
@@ -2513,32 +2479,27 @@ void test_large_buffer_capabilities_display()
     const auto style = GetWindowLongPtrW(buffer, GWL_STYLE);
     expect_true("wrapped diagnostics can be scrolled without editing", (style &
         (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL)) == (ES_READONLY | ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL));
-    for (const UINT dpi : {GetDpiForWindow(gui.window), 144u, 192u}) {
-        RECT suggested{0, 0, MulDiv(760, static_cast<int>(dpi), 96), MulDiv(700, static_cast<int>(dpi), 96)};
-        (void)Gui::send(gui.window, WM_DPICHANGED, MAKEWPARAM(dpi, dpi), reinterpret_cast<LPARAM>(&suggested));
-        MINMAXINFO limits{};
-        (void)Gui::send(gui.window, WM_GETMINMAXINFO, 0, reinterpret_cast<LPARAM>(&limits));
-        expect("diagnostic window can use its minimum size", SetWindowPos(gui.window, nullptr, 0, 0,
-            limits.ptMinTrackSize.x, limits.ptMinTrackSize.y, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE), TRUE);
+    const auto check_layout_fit = [&] {
         check_control_bounds(gui.window);
         check_output_text_fits(gui);
         for (const auto id : {ui::control_id::buffer, ui::control_id::file, ui::control_id::error}) {
             check_readonly_final_line(gui, id);
         }
+    };
+    for (const UINT dpi : {GetDpiForWindow(gui.window), 144u, 192u}) {
+        const auto suggested = send_dpi_change(gui.window, dpi);
+        resize_to_minimum(gui.window);
+        check_layout_fit();
         if (dpi == 144) {
             // Model the outer bounds left after a 720/768-pixel monitor's work
             // area limits a 150%-scaled window. Do not rely on this test host's
             // actual monitor being small enough to expose clipped controls.
             expect("small work-area height can limit the window", SetWindowPos(gui.window, nullptr, 0, 0,
-                suggested.right, 640, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE), TRUE);
+                suggested.right - suggested.left, 640, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE), TRUE);
             RECT limited{};
             expect("the limited window bounds can be read", GetWindowRect(gui.window, &limited), TRUE);
             expect("minimum tracking size does not exceed the small work-area height", limited.bottom - limited.top, 640);
-            check_control_bounds(gui.window);
-            check_output_text_fits(gui);
-            for (const auto id : {ui::control_id::buffer, ui::control_id::file, ui::control_id::error}) {
-                check_readonly_final_line(gui, id);
-            }
+            check_layout_fit();
         }
         expect_true("DPI and scrolling retain the complete diagnostic text", gui.text(ui::control_id::buffer) == diagnostic);
     }
@@ -2550,12 +2511,11 @@ void test_large_buffer_capabilities_display()
 void test_failed_reinitialization_device_display()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     driver.on_init = [&] { driver.fail_init = driver.inits == 2; };
     Gui gui(driver, source(file));
     gui.settled(L"Stopped");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     driver.message_notification(kAsioResetRequest, 0, nullptr, nullptr);
     gui.state(L"Error");
     expect_true("failed reinitialization clears the available device display",
@@ -2570,9 +2530,8 @@ void test_failed_reinitialization_device_display()
 void test_invalid_configuration_display()
 {
     TempFile audio, configuration;
-    constexpr std::string_view text = "[Device.{76543210-89AB-CDEF-8123-456789ABCDEF}]\nStartSilence=1001\n";
-    GuiDriver driver;
-    Gui gui(driver, source(audio), SW_HIDE, 0ms, configuration.write(Bytes(text.begin(), text.end())));
+    ControllerDriver driver;
+    Gui gui(driver, {.path = source(audio), .settings_path = configuration.write_text(device_ini("StartSilence=1001\n"))});
     gui.state(L"Error");
     expect_true("GUI names the rejected configuration setting", gui.text(ui::control_id::error).find(L"StartSilence") != std::wstring::npos);
     expect_true("GUI never offers Play after a configuration error", !gui.enabled(ui::control_id::play_pause));
@@ -2582,10 +2541,22 @@ void test_invalid_configuration_display()
     expect("bad configuration leaves ASIO unopened", driver.releases, 0);
 }
 
-constexpr std::string_view selected_config =
-    "[General]\nSelectedDevice={76543210-89AB-CDEF-8123-456789ABCDEF}\n"
-    "[Device.{76543210-89AB-CDEF-8123-456789ABCDEF}]\n"
-    "Name=日本語 DAC\nOutputPair=1\nBufferSize=0\nStartSilence=0\n";
+std::string selected_config()
+{
+    return "[General]\nSelectedDevice=" + std::string(selected_clsid_narrow) + "\n" +
+        device_ini("Name=日本語 DAC\nOutputPair=1\nBufferSize=0\nStartSilence=0\n");
+}
+
+void expect_control_updates(const Gui::ControlUpdates& before, const Gui::ControlUpdates& after,
+    int allowed_text_id, const char* context)
+{
+    for (int id = ui::control_id::first; id <= ui::control_id::last; ++id) {
+        const auto slot = ui::control_id::slot(id);
+        expect("WM_SETTEXT to control " + std::to_string(id) + " " + context,
+            after.texts[slot] - before.texts[slot], id == allowed_text_id ? 1u : 0u);
+    }
+    expect(std::string("enables ") + context, after.enables - before.enables, 0);
+}
 
 std::string read_configuration(const wchar_t* path)
 {
@@ -2620,16 +2591,16 @@ void test_window_persistence()
 {
     TempFile audio, configuration;
     const auto source_path = source(audio);
-    const std::string initial(selected_config);
-    const auto path = configuration.write(Bytes(initial.begin(), initial.end()));
+    const auto initial = selected_config();
+    const auto path = configuration.write_text(initial);
     wavplay::settings::WindowPlacement saved;
     {
-        GuiDriver driver;
-        Gui gui(driver, source_path, SW_HIDE, 100ms, path, true);
+        ControllerDriver driver;
+        Gui gui(driver, {.path = source_path, .start_silence = 100ms, .settings_path = path, .read_selected_device = true});
         gui.settled(L"Stopped");
         expect_true("INI-selected device and its Unicode label are shown",
             gui.text(ui::control_id::device).find(L"日本語 DAC") != std::wstring::npos &&
-            gui.text(ui::control_id::device).find(selected_text) != std::wstring::npos &&
+            gui.text(ui::control_id::device).find(selected_clsid) != std::wstring::npos &&
             gui.text(ui::control_id::output) == L"Output: 1 / 2 (configured)");
         const auto work = work_area(gui.window);
         const auto width = (std::min)(1000L, work.right - work.left);
@@ -2642,7 +2613,7 @@ void test_window_persistence()
         // A completed manual edit while the application is running must survive
         // its later position save, and apply only to the next controller.
         const std::string edited = initial + "\n; manual edit kept\n[Future]\n日本語=value\n";
-        configuration.write(Bytes(edited.begin(), edited.end()));
+        configuration.write_text(edited);
         gui.request_close();
         expect("window settings save succeeds", gui.finish(), 0);
         driver.check_closed();
@@ -2651,8 +2622,8 @@ void test_window_persistence()
     const auto stored = wavplay::settings::load_application_config(path).window.value();
     expect_bounds(RECT{stored.x, stored.y, stored.x + stored.width, stored.y + stored.height}, saved);
     {
-        GuiDriver driver;
-        Gui gui(driver, source_path, SW_HIDE, 100ms, path, true);
+        ControllerDriver driver;
+        Gui gui(driver, {.path = source_path, .start_silence = 100ms, .settings_path = path, .read_selected_device = true});
         gui.settled(L"Stopped");
         expect_bounds(window_bounds(gui.window), saved);
         check_control_bounds(gui.window);
@@ -2666,12 +2637,11 @@ void test_maximized_and_minimized_persistence()
 {
     TempFile audio, configuration;
     const auto source_path = source(audio);
-    const std::string initial(selected_config);
-    const auto path = configuration.write(Bytes(initial.begin(), initial.end()));
+    const auto path = configuration.write_text(selected_config());
     RECT normal{};
     {
-        GuiDriver driver;
-        Gui gui(driver, source_path, SW_SHOWNOACTIVATE, 0ms, path, true);
+        ControllerDriver driver;
+        Gui gui(driver, {.path = source_path, .show_command = SW_SHOWNOACTIVATE, .settings_path = path, .read_selected_device = true});
         gui.settled(L"Stopped");
         normal = window_bounds(gui.window);
         (void)Gui::send(gui.window, WM_SYSCOMMAND, SC_MAXIMIZE);
@@ -2685,8 +2655,8 @@ void test_maximized_and_minimized_persistence()
     expect_true("minimizing does not erase the maximized state", saved.maximized);
     expect_bounds(normal, saved);
     {
-        GuiDriver driver;
-        Gui gui(driver, source_path, SW_SHOWMINIMIZED, 0ms, path, true);
+        ControllerDriver driver;
+        Gui gui(driver, {.path = source_path, .show_command = SW_SHOWMINIMIZED, .settings_path = path, .read_selected_device = true});
         gui.settled(L"Stopped");
         expect_true("explicit launch-minimized state is honored", IsIconic(gui.window) != FALSE);
         (void)Gui::send(gui.window, WM_SYSCOMMAND, SC_RESTORE);
@@ -2695,8 +2665,8 @@ void test_maximized_and_minimized_persistence()
         expect("launch-minimized window retains the saved maximized state", gui.finish(), 0);
     }
     {
-        GuiDriver driver;
-        Gui gui(driver, source_path, SW_SHOWNOACTIVATE, 0ms, path, true);
+        ControllerDriver driver;
+        Gui gui(driver, {.path = source_path, .show_command = SW_SHOWNOACTIVATE, .settings_path = path, .read_selected_device = true});
         gui.settled(L"Stopped");
         expect_true("saved maximized state is restored", IsZoomed(gui.window) != FALSE);
         (void)Gui::send(gui.window, WM_SYSCOMMAND, SC_RESTORE);
@@ -2712,11 +2682,10 @@ void test_maximized_and_minimized_persistence()
 void test_quiet_progress_while_minimized()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     Gui gui(driver, source(file, 48000 * 4), SW_SHOWNOACTIVATE);
     gui.settled(L"Stopped");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     expect_true("playback starts at zero", gui.text(ui::control_id::time) == L"Time: 0:00 / 0:04");
     (void)Gui::send(gui.window, WM_SYSCOMMAND, SC_MINIMIZE);
     gui.wait_until([&] { return IsIconic(gui.window) != FALSE; }, "minimize during playback");
@@ -2725,8 +2694,7 @@ void test_quiet_progress_while_minimized()
     // 1,100 blocks of 48 frames reach the next whole second. Wake the control
     // thread so that it publishes that progress now rather than at its next
     // periodic wake.
-    for (unsigned i = 0; i < 1100; ++i) { driver.pulse(); }
-    wavplay::playback::wake_playback_control();
+    pulse_and_wake(driver, 1100);
     // Each read wakes the UI, whose refresh() renders the revision the quiet
     // progress still stored. Its snapshot waits for the controller's lock, under
     // which the listener would have posted, so once the second shows, any post
@@ -2748,8 +2716,7 @@ void test_quiet_progress_while_minimized()
     // Nothing was published since: the restore itself posts nothing.
     gui.drain_input();
     expect("restoring needs no new notification", gui.posted_notifications(), posted);
-    for (unsigned i = 0; i < 1000; ++i) { driver.pulse(); }
-    wavplay::playback::wake_playback_control();
+    pulse_and_wake(driver, 1000);
     gui.wait_until([&] { return gui.posted_notifications() > posted; }, "progress notification after restoring");
     gui.wait_until([&] { return gui.text(ui::control_id::time) == L"Time: 0:02 / 0:04"; },
         "elapsed time while restored");
@@ -2770,25 +2737,18 @@ void test_quiet_progress_while_minimized()
 void test_progress_refresh_rewrites_only_time()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     Gui gui(driver, source(file, 48000 * 4));
     gui.settled(L"Stopped");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     expect_true("playback starts at zero", gui.text(ui::control_id::time) == L"Time: 0:00 / 0:04");
     gui.drain_input();
     const auto before = gui.control_updates();
-    for (unsigned i = 0; i < 1100; ++i) { driver.pulse(); } // The next whole second, as above.
-    wavplay::playback::wake_playback_control();
+    pulse_and_wake(driver, 1100); // The next whole second, as above.
     gui.wait_until([&] { return gui.text(ui::control_id::time) == L"Time: 0:01 / 0:04"; }, "elapsed time");
     gui.drain_input(); // Retrieved only after the refresh that set the second has returned.
     const auto after = gui.control_updates();
-    for (int id = ui::control_id::first; id <= ui::control_id::last; ++id) {
-        const auto slot = ui::control_id::slot(id);
-        expect("WM_SETTEXT to control " + std::to_string(id) + " for a new second", after.texts[slot] - before.texts[slot],
-            id == ui::control_id::time ? 1 : 0);
-    }
-    expect("a progress refresh enables or disables no control", after.enables - before.enables, 0);
+    expect_control_updates(before, after, ui::control_id::time, "for a new second");
     expect("same-track progress makes no list selection query", after.selection_queries - before.selection_queries, 0);
     gui.request_close();
     expect("the progress window closes cleanly", gui.finish(), 0);
@@ -2800,11 +2760,10 @@ void test_progress_refresh_at_track_boundary()
     TempFile first, second, playlist;
     const auto first_path = source(first, 48000 + 13);
     const auto second_path = source(second, 48000 * 3 + 29);
-    GuiDriver driver;
-    Gui gui(driver, {}, SW_HIDE, 0ms, {}, false, playlist_file(playlist, {first_path, second_path}));
+    ControllerDriver driver;
+    Gui gui(driver, {.playlist_path = playlist_file(playlist, {first_path, second_path})});
     gui.settled(L"Stopped");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     expect_true("the first track starts with its own duration", gui.text(ui::control_id::time) == L"Time: 0:00 / 0:01");
     gui.drain_input();
     const auto before = gui.control_updates();
@@ -2813,8 +2772,7 @@ void test_progress_refresh_at_track_boundary()
     // list row and duration together, without changing the existing allocation.
     // Consume less than the initial two-second fill, so producer scheduling
     // cannot turn this UI check into an artificial underrun.
-    for (unsigned i = 0; i < 1100; ++i) { driver.pulse(); }
-    wavplay::playback::wake_playback_control();
+    pulse_and_wake(driver, 1100);
     gui.wait_until([&] {
         return gui.text(ui::control_id::file) == second_path &&
             gui.text(ui::control_id::time) == L"Time: 0:00 / 0:03";
@@ -2838,25 +2796,22 @@ void test_progress_refresh_at_track_boundary()
 void test_failed_ui_renders_once_per_revision(bool playing)
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     Gui gui(driver, source(file, playing ? 48000 * 4 : 1000));
     gui.settled(L"Stopped");
     if (playing) {
-        gui.click(ui::control_id::play_pause);
-        gui.settled(L"Playing");
+        gui.start_playing();
         // Establish a successful lightweight progress refresh before entering
         // the terminal UI failure path, which must still close without copying
         // another snapshot or attempting normal rendering.
-        for (unsigned index = 0; index < 1100; ++index) { driver.pulse(); }
-        wavplay::playback::wake_playback_control();
+        pulse_and_wake(driver, 1100);
         gui.wait_until([&] { return gui.text(ui::control_id::time) == L"Time: 0:01 / 0:04"; },
             "progress before the UI failure");
     }
     const auto pending = GetDlgItem(gui.window, ui::control_id::pending);
     (void)Gui::send(pending, WM_CLOSE);
     expect("the pending control is destroyed", IsWindow(pending), FALSE);
-    RECT bounds{};
-    if (!GetWindowRect(gui.window, &bounds)) { throw std::runtime_error("Cannot query the player rectangle"); }
+    const auto bounds = window_bounds(gui.window);
     // The new client size makes WM_SIZE lay out every control again.
     if (!SetWindowPos(gui.window, nullptr, 0, 0, bounds.right - bounds.left + 16, bounds.bottom - bounds.top + 16,
         SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) {
@@ -2879,13 +2834,7 @@ void test_failed_ui_renders_once_per_revision(bool playing)
         gui.responsive();
     }
     settle();
-    const auto after = gui.control_updates();
-    for (int id = ui::control_id::first; id <= ui::control_id::last; ++id) {
-        const auto slot = ui::control_id::slot(id);
-        expect("WM_SETTEXT to control " + std::to_string(id) + " on unrelated wakes after a UI failure",
-            after.texts[slot] - before.texts[slot], 0);
-    }
-    expect("unrelated wakes after a UI failure enable or disable no control", after.enables - before.enables, 0);
+    expect_control_updates(before, gui.control_updates(), 0, "on unrelated wakes after a UI failure");
     expect_true("the failed UI still shows Closed with Close enabled",
         gui.text(ui::control_id::status) == L"Closed" && gui.enabled(ui::control_id::stop));
     gui.click(ui::control_id::stop);
@@ -2902,7 +2851,7 @@ void test_failed_ui_renders_once_per_revision(bool playing)
 void test_external_destroy_with_queued_notification(bool fault)
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     CallGate release_call;
     driver.on_release = [&] { release_call.block(); };
     driver.sample_rate = fault ? 44100 : 48000;
@@ -2910,13 +2859,9 @@ void test_external_destroy_with_queued_notification(bool fault)
     Gui gui(driver, source(file, 48000 * 4), SW_SHOWNOACTIVATE);
     ReleaseGate release{release_call};
     gui.settled(L"Stopped");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     // The visible window posts the next second while its thread is held.
-    gui.destroy_with_queued_notification([&] {
-        for (unsigned i = 0; i < 1100; ++i) { driver.pulse(); }
-        wavplay::playback::wake_playback_control();
-    });
+    gui.destroy_with_queued_notification([&] { pulse_and_wake(driver, 1100); });
     expect("the window is destroyed", IsWindow(gui.window), FALSE);
     // WM_DESTROY requested Close. Closed is published only once Release
     // returns, after the UI has handled the destruction.
@@ -2930,12 +2875,17 @@ void test_external_destroy_with_queued_notification(bool fault)
 
 void test_offscreen_placement()
 {
+    TempFile audio;
+    const auto audio_path = source(audio);
     for (const auto geometry : {"", "X=2000000000\nY=2000000000\nWidth=1\nHeight=1\n",
         "X=-20000000\nY=-20000000\nWidth=10000000\nHeight=10000000\n"}) {
-        TempFile audio, configuration;
-        const auto text = std::string(selected_config) + "[Window]\n" + geometry;
-        GuiDriver driver;
-        Gui gui(driver, source(audio), SW_HIDE, 0ms, configuration.write(Bytes(text.begin(), text.end())), true);
+        TempFile configuration;
+        ControllerDriver driver;
+        Gui gui(driver, {
+            .path = audio_path,
+            .settings_path = configuration.write_text(selected_config() + "[Window]\n" + geometry),
+            .read_selected_device = true
+        });
         gui.settled(L"Stopped");
         const auto actual = window_bounds(gui.window), area = work_area(gui.window);
         expect_true("disconnected-monitor and oversized placement fits the current work area",
@@ -2951,8 +2901,8 @@ void test_missing_device_display()
     TempFile audio, configuration;
     const auto path = configuration.write({});
     expect("test starts with a missing configuration", DeleteFileW(path), TRUE);
-    GuiDriver driver;
-    Gui gui(driver, source(audio), SW_HIDE, 0ms, path, true);
+    ControllerDriver driver;
+    Gui gui(driver, {.path = source(audio), .settings_path = path, .read_selected_device = true});
     gui.state(L"Error");
     expect_true("missing selection explicitly shows NO DEVICE", gui.text(ui::control_id::device) == L"Device: NO DEVICE");
     expect_true("missing selection explains the INI setting", gui.text(ui::control_id::error).find(L"SelectedDevice") != std::wstring::npos);
@@ -2967,10 +2917,10 @@ void test_missing_device_display()
 void test_settings_save_error_display()
 {
     TempFile audio, configuration;
-    const std::string original(selected_config);
-    const auto path = configuration.write(Bytes(original.begin(), original.end()));
-    GuiDriver driver;
-    Gui gui(driver, source(audio), SW_HIDE, 0ms, path, true);
+    const auto original = selected_config();
+    const auto path = configuration.write_text(original);
+    ControllerDriver driver;
+    Gui gui(driver, {.path = source(audio), .settings_path = path, .read_selected_device = true});
     gui.settled(L"Stopped");
     const wavplay::core::UniqueHandle lock(CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr));
     expect_true("test locks replacement of the settings file", lock.get() != INVALID_HANDLE_VALUE);
@@ -3017,7 +2967,7 @@ Chunk pcm24_gui_samples()
     return data;
 }
 
-void prepare_sample_driver(GuiDriver& driver)
+void prepare_sample_driver(ControllerDriver& driver)
 {
     // Play changes the clock to the WAV's 48 kHz; Close must restore 44.1 kHz.
     driver.sample_rate = 44100;
@@ -3027,8 +2977,8 @@ void prepare_sample_driver(GuiDriver& driver)
 std::size_t check_sample_capture(const std::vector<MockAsio::Block>& blocks, const Bytes& source,
     std::size_t first_frame, std::size_t silence_blocks)
 {
-    constexpr std::size_t width = GuiDriver::frames;
-    expect("PCM capture includes the initial buffers", static_cast<int>(blocks.size() >= 2), 1);
+    constexpr std::size_t width = ControllerDriver::block;
+    expect_true("PCM capture includes the initial buffers", blocks.size() >= 2);
     std::array<Bytes, 2> output;
     for (std::size_t block = 0; block < blocks.size(); ++block) {
         for (std::size_t channel = 0; channel < 2; ++channel) {
@@ -3054,7 +3004,7 @@ std::size_t check_sample_capture(const std::vector<MockAsio::Block>& blocks, con
         if (!silent) { break; }
         --frames;
     }
-    expect("PCM capture stays inside the WAV", static_cast<int>(first_frame + frames <= sample_frames), 1);
+    expect_true("PCM capture stays inside the WAV", first_frame + frames <= sample_frames);
     for (std::size_t frame = 0; frame < frames; ++frame) {
         for (std::size_t channel = 0; channel < 2; ++channel) {
             const auto input = ((first_frame + frame) * 2 + channel) * sample_bytes;
@@ -3078,13 +3028,9 @@ void test_sample_transport()
     const auto path = file.write(wave({pcm24(2, 48000), data}));
     constexpr auto total_frames = sample_frames;
     constexpr auto silence_blocks = static_cast<std::size_t>(sample_start_silence.count()); // 48 frames at 48 kHz = 1 ms.
-    GuiDriver driver;
+    ControllerDriver driver;
     prepare_sample_driver(driver);
     Gui gui(driver, path, SW_HIDE, sample_start_silence);
-    const auto play = [&] {
-        gui.click(ui::control_id::play_pause);
-        gui.settled(L"Playing");
-    };
     const auto advance = [&] {
         for (std::size_t tick = 0; tick < silence_blocks + 3; ++tick) { driver.pulse(); }
     };
@@ -3095,27 +3041,27 @@ void test_sample_transport()
         gui.responsive();
     };
     gui.settled(L"Stopped");
-    play();
+    gui.start_playing();
     pause();
-    play();
+    gui.start_playing();
     gui.play_to_end(driver);
-    play(); // EOF replay starts at the beginning.
+    gui.start_playing(); // EOF replay starts at the beginning.
     gui.play_to_end(driver);
-    play();
+    gui.start_playing();
     advance();
     gui.key(VK_ESCAPE);
     gui.settled(L"Stopped"); // Stop requires no further callback.
-    play();
+    gui.start_playing();
     gui.play_to_end(driver);
-    play();
+    gui.start_playing();
     pause();
     gui.click(ui::control_id::stop); // Stop also resets a retained pause position.
     gui.settled(L"Stopped");
-    play();
+    gui.start_playing();
     gui.play_to_end(driver);
-    play();
+    gui.start_playing();
     pause();
-    expect("PCM GUI keeps a clear error field", static_cast<int>(gui.text(ui::control_id::error).empty()), 1);
+    expect_true("PCM GUI keeps a clear error field", gui.text(ui::control_id::error).empty());
     gui.request_close();
     expect("PCM paused Close succeeds", gui.finish(), 0);
     expect("PCM transport creates exactly the requested runs", driver.captures.size(), 8);
@@ -3124,13 +3070,13 @@ void test_sample_transport()
         return check_sample_capture(driver.captures.at(run), data.payload, first, silence_blocks);
     };
     const auto paused = check(0);
-    expect("PCM pause retains an interior block boundary",
-        static_cast<int>(paused > 0 && paused < total_frames && paused % GuiDriver::frames == 0), 1);
+    expect_true("PCM pause retains an interior block boundary",
+        paused > 0 && paused < total_frames && paused % ControllerDriver::block == 0);
     expect("PCM pause and resume have no missing or duplicate frames", paused + check(1, paused), total_frames);
     expect("PCM EOF then Play reproduces the entire track", check(2), total_frames);
     for (const auto run : {3u, 5u, 7u}) {
         const auto prefix = check(run);
-        expect("PCM interrupted run is an exact proper prefix", static_cast<int>(prefix > 0 && prefix < total_frames), 1);
+        expect_true("PCM interrupted run is an exact proper prefix", prefix > 0 && prefix < total_frames);
     }
     expect("PCM Stop then Play reproduces the entire track", check(4), total_frames);
     expect("PCM paused Stop then Play reproduces the entire track", check(6), total_frames);
@@ -3144,18 +3090,17 @@ void test_sample_close_playing()
     TempFile file;
     const auto data = pcm24_gui_samples();
     const auto path = file.write(wave({pcm24(2, 48000), data}));
-    GuiDriver driver;
+    ControllerDriver driver;
     prepare_sample_driver(driver);
     Gui gui(driver, path);
     gui.settled(L"Stopped");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     driver.pulse();
     gui.request_close(); // No callback is needed after Close either.
     expect("PCM playing Close succeeds", gui.finish(), 0);
     expect("PCM playing Close stops the one stream", driver.captures.size(), 1);
     const auto frames = check_sample_capture(driver.captures.front(), data.payload, 0, 0);
-    expect("PCM playing Close truncates an exact prefix", static_cast<int>(frames > 0 && frames < sample_frames), 1);
+    expect_true("PCM playing Close truncates an exact prefix", frames > 0 && frames < sample_frames);
     expect("PCM playing Close restores the original sample rate", static_cast<long>(driver.sample_rate), 44100);
     driver.check_closed();
     expect("PCM playing Close releases the WAV", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
@@ -3168,15 +3113,14 @@ void test_insufficient_output_rejected()
     // is a property of the input format, not of this particular sample content.
     // The 32-bit container is wide enough; only its 20 valid bits are not.
     const auto path = file.write(wave({pcm24(2, 48000), {"data", Bytes(100 * 2 * sample_bytes, 0)}}));
-    GuiDriver driver;
+    ControllerDriver driver;
     driver.left_type = driver.right_type = ASIOSTInt32LSB20;
     Gui gui(driver, path);
     gui.settled(L"Stopped");
     gui.click(ui::control_id::play_pause);
     gui.state(L"Error");
-    expect("GUI explains the output rejection",
-        static_cast<int>(gui.text(ui::control_id::error).find(L"lossless") != std::wstring::npos), 1);
-    expect("rejected output disables Play", static_cast<int>(gui.enabled(ui::control_id::play_pause)), 0);
+    expect_true("GUI explains the output rejection", gui.text(ui::control_id::error).find(L"lossless") != std::wstring::npos);
+    expect_true("rejected output disables Play", !gui.enabled(ui::control_id::play_pause));
     gui.responsive();
     gui.request_close();
     expect("rejected output returns failure", gui.finish(), 1);
@@ -3195,11 +3139,11 @@ void test_invalid_input_rejected()
     data.payload[data.payload.size() - 4] = 0x80;
     TempFile file;
     const auto path = file.write(wave({extensible_pcm(2, 48000, 24, 32), data}));
-    GuiDriver driver;
+    ControllerDriver driver;
     Gui gui(driver, path);
     gui.state(L"Error"); // Invalid data is refused while opening, before any Play.
-    expect("invalid WAV explains the error", static_cast<int>(gui.text(ui::control_id::error).empty()), 0);
-    expect("invalid WAV disables Play", static_cast<int>(gui.enabled(ui::control_id::play_pause)), 0);
+    expect_true("invalid WAV explains the error", !gui.text(ui::control_id::error).empty());
+    expect_true("invalid WAV disables Play", !gui.enabled(ui::control_id::play_pause));
     gui.key(VK_SPACE);
     gui.responsive();
     gui.request_close();
@@ -3213,7 +3157,7 @@ void test_invalid_input_rejected()
 void test_keyboard_focus_survives_transport()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     Gui gui(driver, source(file), SW_SHOWNORMAL);
     gui.settled(L"Stopped");
     (void)gui.require_keyboard_focus("initial activation"); // No text-box click is required.
@@ -3248,7 +3192,7 @@ void test_keyboard_focus_survives_transport()
 void test_focus_policy()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     CallGate release_call;
     driver.on_release = [&] { release_call.block(); };
     Gui gui(driver, source(file, 48000 * 4), SW_SHOWNORMAL);
@@ -3259,8 +3203,7 @@ void test_focus_policy()
     // shown. Either way the frame never hands the focus to the Buffer text.
     gui.reactivate();
     expect("initialization focuses the enabled playlist", focused(), ui::control_id::playlist);
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     gui.focus(ui::control_id::stop);
     gui.reactivate();
     expect("reactivation restores Stop", focused(), ui::control_id::stop);
@@ -3292,7 +3235,7 @@ void test_focus_policy()
 void test_starting_and_rapid_commands()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     CallGate start;
     driver.on_call = [&](MockAsio::Call call) { if (call == MockAsio::Call::start) { start.block(); } };
     Gui gui(driver, source(file));
@@ -3301,7 +3244,7 @@ void test_starting_and_rapid_commands()
     gui.click(ui::control_id::play_pause);
     start.wait();
     gui.state(L"Starting");
-    expect("Play is disabled while start is pending", static_cast<int>(gui.enabled(ui::control_id::play_pause)), 0);
+    expect_true("Play is disabled while start is pending", !gui.enabled(ui::control_id::play_pause));
     for (unsigned i = 0; i < 80; ++i) { gui.click(ui::control_id::play_pause); gui.key(VK_SPACE); }
     gui.drain_input();
     gui.responsive();
@@ -3309,7 +3252,7 @@ void test_starting_and_rapid_commands()
     for (unsigned i = 0; i < 80; ++i) { gui.click(ui::control_id::stop); gui.key(VK_ESCAPE); }
     gui.drain_input();
     gui.responsive();
-    expect("Stop acceptance does not invent Stopped", static_cast<int>(gui.text(ui::control_id::status) != L"Stopped"), 1);
+    expect_true("Stop acceptance does not invent Stopped", gui.text(ui::control_id::status) != L"Stopped");
     start.open();
     gui.settled(L"Stopped");
     gui.request_close();
@@ -3321,19 +3264,18 @@ void test_starting_and_rapid_commands()
 void test_stopping_close(MockAsio::Call blocked_call)
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     CallGate teardown;
     driver.on_call = [&](MockAsio::Call call) { if (call == blocked_call) { teardown.block(); } };
     Gui gui(driver, source(file));
     ReleaseGate release{teardown};
     gui.settled(L"Stopped");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     gui.click(ui::control_id::stop);
     teardown.wait();
     gui.state(L"Stopping");
     gui.responsive();
-    expect("stopping keeps Play disabled", static_cast<int>(gui.enabled(ui::control_id::play_pause)), 0);
+    expect_true("stopping keeps Play disabled", !gui.enabled(ui::control_id::play_pause));
     gui.request_close();
     gui.responsive();
     expect("window survives blocked driver teardown", IsWindow(gui.window), TRUE);
@@ -3345,7 +3287,7 @@ void test_stopping_close(MockAsio::Call blocked_call)
 void test_release_close()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     CallGate release_call;
     driver.on_release = [&] { release_call.block(); };
     Gui gui(driver, source(file));
@@ -3364,13 +3306,13 @@ void test_release_close()
 void test_errors(bool initialization)
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     driver.fail_init = initialization;
     driver.fail_start = !initialization;
     Gui gui(driver, source(file));
     if (!initialization) { gui.settled(L"Stopped"); gui.click(ui::control_id::play_pause); }
     gui.state(L"Error");
-    expect("GUI failure has an error explanation", static_cast<int>(!gui.text(ui::control_id::error).empty()), 1);
+    expect_true("GUI failure has an error explanation", !gui.text(ui::control_id::error).empty());
     if (initialization) {
         expect_true("failed driver initialization shows NO DEVICE", gui.text(ui::control_id::device) == L"Device: NO DEVICE");
     } else {
@@ -3379,7 +3321,7 @@ void test_errors(bool initialization)
         expect_true("failed start retains the preferred request independently",
             gui.text(ui::control_id::buffer).starts_with(L"Requested: driver preferred (BufferSize=0)"));
     }
-    expect("GUI fault rejects further Play", static_cast<int>(gui.enabled(ui::control_id::play_pause)), 0);
+    expect_true("GUI fault rejects further Play", !gui.enabled(ui::control_id::play_pause));
     gui.responsive();
     gui.request_close();
     expect("faulted GUI returns failure", gui.finish(), 1);
@@ -3389,17 +3331,16 @@ void test_errors(bool initialization)
 void test_shutdown_error()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     driver.sample_rate = 44100;
     driver.refuse_restore = true;
     Gui gui(driver, source(file));
     gui.settled(L"Stopped");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     gui.request_close();
     gui.state(L"Closed");
-    expect("new shutdown error stays visible", static_cast<int>(!gui.text(ui::control_id::error).empty()), 1);
-    expect("closed failure offers Close", static_cast<int>(gui.text(ui::control_id::stop).find(L"Close") != std::wstring::npos), 1);
+    expect_true("new shutdown error stays visible", !gui.text(ui::control_id::error).empty());
+    expect_true("closed failure offers Close", gui.text(ui::control_id::stop).find(L"Close") != std::wstring::npos);
     gui.responsive();
     gui.click(ui::control_id::stop);
     expect("cleanup failure returns failure", gui.finish(), 1);
@@ -3411,15 +3352,14 @@ enum class SessionEnd { playing, nested_loop, failed_restore };
 void test_session_end(SessionEnd variant)
 {
     TempFile audio, configuration;
-    const std::string initial(selected_config);
-    const auto path = configuration.write(Bytes(initial.begin(), initial.end()));
-    GuiDriver driver;
+    const auto path = configuration.write_text(selected_config());
+    ControllerDriver driver;
     driver.sample_rate = 44100; // Play changes the clock to the WAV's 48 kHz.
     driver.refuse_restore = variant == SessionEnd::failed_restore;
-    Gui gui(driver, source(audio, 48000 * 4), SW_SHOWNOACTIVATE, 0ms, path, true);
+    Gui gui(driver, {.path = source(audio, 48000 * 4), .show_command = SW_SHOWNOACTIVATE,
+        .settings_path = path, .read_selected_device = true});
     gui.settled(L"Stopped");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     expect("a session-end query is never vetoed", gui.session_end(WM_QUERYENDSESSION, false), TRUE);
     expect("a cancelled session end returns zero", gui.session_end(WM_ENDSESSION, false), 0);
     gui.state(L"Playing");
@@ -3459,7 +3399,7 @@ void test_session_end(SessionEnd variant)
 void test_session_end_after_close()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     CallGate release_call;
     driver.on_release = [&] { release_call.block(); };
     Gui gui(driver, source(file), SW_SHOWNOACTIVATE);
@@ -3488,7 +3428,7 @@ void test_session_end_after_close()
 void test_session_end_deadline()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     CallGate release_call;
     driver.on_release = [&] { release_call.block(); };
     Gui gui(driver, source(file), SW_SHOWNOACTIVATE);
@@ -3514,13 +3454,12 @@ void test_session_end_deadline()
 void test_session_end_after_cleanup_error()
 {
     TempFile file;
-    GuiDriver driver;
+    ControllerDriver driver;
     driver.sample_rate = 44100;
     driver.refuse_restore = true;
     Gui gui(driver, source(file));
     gui.settled(L"Stopped");
-    gui.click(ui::control_id::play_pause);
-    gui.settled(L"Playing");
+    gui.start_playing();
     gui.request_close();
     gui.state(L"Closed");
     expect_true("the cleanup error awaits acknowledgment",

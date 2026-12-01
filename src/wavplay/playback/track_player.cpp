@@ -146,21 +146,14 @@ PlaybackResult TrackPlayer::reinitialize(asio::DriverSession& session, PlaybackO
     auto token = *begun;
     idle_token_ = token;
     auto& driver = session.reopen();
-    if (cancelled()) {
-        signal.stop(token);
-    } else if (signal.snapshot() == token) {
+    if (!cancelled() && signal.snapshot() == token) {
         asio::inquire_overload_reporting(driver);
-        if (cancelled()) {
-            signal.stop(token);
-        }
-        if (signal.snapshot() == token) {
+        if (!cancelled() && signal.snapshot() == token) {
             const auto rate = asio::current_sample_rate(driver);
             const bool stopping = cancelled();
             if (!rate) {
                 signal.invalidate(token);
-            } else if (stopping) {
-                signal.stop(token);
-            } else {
+            } else if (!stopping) {
                 (void)signal.advance_clock(token, *rate, PlaybackResult::playing);
             }
         }
@@ -195,9 +188,8 @@ PlaybackResult TrackPlayer::play(asio::DriverSession& session, PlaybackDiagnosti
     PlaybackObserver observer)
 {
     cause_ = nullptr;
-    observe_idle_fault();
-    if (idle_fault_ && !std::exchange(idle_fault_reported_, true)) {
-        return *idle_fault_; // Report the device's reason once instead of a generic refusal.
+    if (const auto fault = take_idle_fault()) {
+        return *fault; // Report the device's reason once instead of a generic refusal.
     }
     if (playing_ || failed_) {
         throw std::logic_error("Playback is active or failed; create a new request before retrying");
@@ -303,8 +295,7 @@ PlaybackResult TrackPlayer::play(asio::DriverSession& session, PlaybackDiagnosti
         }
         if (is_clean_stop(result)) {
             // Commit only after stop, disposal, producer join and final fault observation.
-            position_ = result == PlaybackResult::stopped ? 0 : playlist() ? live_position_ :
-                result == PlaybackResult::completed ? track_->info().frame_count : initial_position + control.submitted_frames;
+            position_ = result == PlaybackResult::stopped ? 0 : live_position_;
         } else if (playlist() && is_track_refusal(result)) {
             result = settle_track_refusal(device, result, progress, initial_index);
         } else {

@@ -6,12 +6,13 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <exception>
 #include <span>
 #include <stdexcept>
 #include <string_view>
-#include <vector>
 
 namespace {
 
@@ -49,9 +50,15 @@ int run_application(int show_command)
     try {
         // The CRT's startup has already split the command line into __wargv
         // with the documented Microsoft C++ rules, the same parser that gives
-        // wmain its argv. Element 0 is the program name.
-        const std::span<wchar_t* const> values(__wargv, static_cast<std::size_t>(__argc));
-        const std::vector<std::wstring_view> arguments(values.begin() + (values.empty() ? 0 : 1), values.end());
+        // wmain its argv. Element 0 is the program name. At most two arguments
+        // are ever valid (--wav <path>); a third suffices to trigger rejection.
+        std::array<std::wstring_view, 3> buffer{};
+        const auto count = __argc > 1 ?
+            std::min<std::size_t>(static_cast<std::size_t>(__argc - 1), buffer.size()) : 0;
+        for (std::size_t index = 0; index < count; ++index) {
+            buffer[index] = __wargv[index + 1];
+        }
+        const std::span<const std::wstring_view> arguments(buffer.data(), count);
         if (arguments.size() == 1 && (arguments[0] == L"--help" || arguments[0] == L"/?")) {
             MessageBoxW(nullptr, usage, L"WAV Player", MB_OK | MB_ICONINFORMATION);
             return 0;
@@ -72,7 +79,9 @@ int run_application(int show_command)
         // open. A refusal leaves the image pageable (core::process_image_locked).
         (void)wavplay::core::lock_process_image();
         options.settings_path = wavplay::ui::executable_settings_path();
-        options.playlist_path = wavplay::ui::executable_playlist_path();
+        if (options.path.empty()) {
+            options.playlist_path = wavplay::ui::executable_playlist_path();
+        }
         return wavplay::ui::run_player_window(options, show_command,
             wavplay::asio::activate_registered_driver, {}, &instance);
     } catch (...) {

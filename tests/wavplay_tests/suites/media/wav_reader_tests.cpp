@@ -14,7 +14,7 @@
 #include <bit>
 #include <cstdint>
 #include <limits>
-#include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -80,7 +80,7 @@ void test_seek_and_reopen()
             expect("initial remaining frames", original.remaining_frames(), 7);
             (void)read_pcm16(original, left, right);
             auto reader = original.reopen();
-            expect("reopened reader at start", static_cast<int>(reader.at_start()), 1);
+            expect_true("reopened reader at start", reader.at_start());
             expect("original cursor after reopen", original.remaining_frames(), 6);
             reader.seek_frame(3);
             expect("remaining frames after seek", reader.remaining_frames(), 4);
@@ -98,13 +98,13 @@ void test_seek_and_reopen()
             expect("invalid seek preserves file cursor", left[0], 4);
 
             reader.seek_frame(7);
-            expect("seek to EOF", static_cast<int>(reader.at_end()), 1);
+            expect_true("seek to EOF", reader.at_end());
             expect("read at sought EOF", read_pcm16(reader, left, right), 0);
             reader.seek_frame(6);
             expect("last frame after backward seek", read_pcm16(reader, left, right), 1);
             expect("last left frame", left[0], 6);
             reader.seek_frame(0);
-            expect("seek to first frame", static_cast<int>(reader.at_start()), 1);
+            expect_true("seek to first frame", reader.at_start());
             expect("seek does not revalidate or replace the file", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SHARING_VIOLATION);
 
             auto moved = std::move(reader);
@@ -122,14 +122,7 @@ void test_failed_reader_cannot_seek_or_reopen()
     TempFile file;
     const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 3)}));
     wavplay::media::WavReader reader(path);
-    const auto handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "open seek failure lock");
-    }
-    const std::unique_ptr<void, decltype(&CloseHandle)> lock(handle, &CloseHandle);
-    if (!LockFile(lock.get(), static_cast<DWORD>(reader.info().data_offset), 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock reader frame");
-    }
+    const auto lock = lock_file_range(path, reader.info().data_offset, 4);
     std::array<std::int16_t, 1> left{}, right{};
     expect_throw<std::system_error>("locked read", [&] { (void)read_pcm16(reader, left, right); });
     expect_throw<std::logic_error>("seek failed reader", [&] { reader.seek_frame(0); });
@@ -141,30 +134,22 @@ void test_reopen_reuses_validated_metadata()
     TempFile file;
     const auto* path = file.write(wave({{"JUNK", {1, 2, 3}}, pcm16(2, 48000), pcm16_ramp(2, 3)}));
     wavplay::media::WavReader original(path);
-    const auto handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "open metadata reuse lock");
-    }
-    const std::unique_ptr<void, decltype(&CloseHandle)> lock(handle, &CloseHandle);
-    const auto data = static_cast<DWORD>(original.info().data_offset);
+    const auto lock = open_read_handle(path);
+    const auto data = original.info().data_offset;
     // The protected file was already fully validated. Resuming needs no header
     // reads, even when another reader temporarily locks the header bytes.
-    if (!LockFile(lock.get(), 0, 0, data, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock validated WAV header");
-    }
+    lock_file_bytes(lock.get(), 0, data);
     auto reader = original.reopen();
     expect("reopen retains rate", reader.info().format.sample_rate, 48000);
     expect("reopen retains channels", reader.info().format.channels, 2);
-    expect("reopen retains data offset", reader.info().data_offset, original.info().data_offset);
+    expect("reopen retains data offset", reader.info().data_offset, data);
     expect("reopen retains frame count", reader.info().frame_count, 3);
     std::array<std::int16_t, 1> left{}, right{};
     expect("reopen starts at protected data", read_pcm16(reader, left, right), 1);
     expect("reopened first left", left[0], 0);
     expect("reopened first right", right[0], -1);
 
-    if (!LockFile(lock.get(), data + 4, 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock reopened PCM frame");
-    }
+    lock_file_bytes(lock.get(), data + 4, 4);
     expect_throw<std::system_error>("reopened reader detects PCM I/O failure", [&] { (void)read_pcm16(reader, left, right); });
     expect_throw<std::logic_error>("failed reopened cursor stays closed", [&] { (void)reader.reopen(); });
     expect("failed reopened cursor does not consume original", original.remaining_frames(), 3);
@@ -187,15 +172,8 @@ void test_read_failure(const wavplay::audio::SampleFormat& output)
     const auto* path = file.write(wave({pcm16(2, 48000), {"data", std::move(samples)}}));
     wavplay::media::WavReader reader(path);
     wavplay::media::WavReader wide_reader(path);
-    const auto handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "open lock handle");
-    }
-    std::unique_ptr<void, decltype(&CloseHandle)> lock_file(handle, &CloseHandle);
-    const auto offset = static_cast<DWORD>(reader.info().data_offset + 4 * (frames - 1));
-    if (!LockFile(lock_file.get(), offset, 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock audio frame");
-    }
+    const auto offset = reader.info().data_offset + 4 * (frames - 1);
+    auto lock_file = lock_file_range(path, offset, 4);
     const auto expect_locked = [](auto read) {
         try {
             read();
@@ -205,7 +183,7 @@ void test_read_failure(const wavplay::audio::SampleFormat& output)
             }
             return;
         }
-        throw std::runtime_error("expected a locked frame read to fail, call succeeded");
+        fail("expected a locked frame read to fail, call succeeded");
     };
     std::vector<std::int16_t> left(frames), right(frames);
     Bytes wide_left(output_bytes * frames), wide_right(output_bytes * frames);
@@ -215,10 +193,8 @@ void test_read_failure(const wavplay::audio::SampleFormat& output)
     };
     expect_locked([&] { (void)read_pcm16(reader, left, right); });
     expect_locked([&] { (void)read_wide(wide_reader); });
-    expect("failed reader cannot start another run", static_cast<int>(wide_reader.at_start()), 0);
-    if (!UnlockFile(lock_file.get(), offset, 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "unlock audio frame");
-    }
+    expect_true("failed reader cannot start another run", !wide_reader.at_start());
+    unlock_file_bytes(lock_file.get(), offset, 4);
     lock_file.reset();
     expect("failed readers released WAV", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
     expect_throw<std::logic_error>("empty request after failure", [&] { (void)read_pcm16(reader, {}, {}); });
@@ -345,7 +321,7 @@ void test_interleaved_block_aliases()
             expected[distance + offset] = static_cast<std::byte>(right & 255);
             expected[distance + offset + 1] = static_cast<std::byte>(right >> 8);
         }
-        expect("accepted periodic spans preserve every sample and gap", static_cast<int>(storage == expected), 1);
+        expect_true("accepted periodic spans preserve every sample and gap", storage == expected);
     }
     // Partial ranges whose hulls do not overlap retain the original exact-range
     // contract; unused full-block space need not separate these destinations.
@@ -358,7 +334,7 @@ void test_interleaved_block_aliases()
     expected.fill(std::byte{0xa5});
     expected[0] = expected[1] = std::byte{0};
     expected[2] = expected[3] = std::byte{0xff};
-    expect("partial hulls touch only the requested samples", static_cast<int>(storage == expected), 1);
+    expect_true("partial hulls touch only the requested samples", storage == expected);
 }
 
 void test_interleaved_block_reads()
@@ -408,7 +384,7 @@ void test_interleaved_block_reads()
                             expected[offset + (reverse ? 0 : distance) + byte] = reference_right[frame * output.bytes() + byte];
                         }
                     }
-                    expect("interleaved reads preserve samples, slot gaps and outer guards", static_cast<int>(actual == expected), 1);
+                    expect_true("interleaved reads preserve samples, slot gaps and outer guards", actual == expected);
                 }
             }
         }
@@ -509,7 +485,7 @@ void test_wide_pcm_reader(std::uint8_t bits)
             wavplay::media::WavReader reader(path);
             expect("wide PCM rate", reader.info().format.sample_rate, rate);
             expect("wide PCM channels", reader.info().format.channels, channels);
-            expect("wide PCM format", static_cast<int>(reader.info().format.sample == sample), 1);
+            expect_true("wide PCM format", reader.info().format.sample == sample);
             expect("wide PCM frame count excludes padding", reader.info().frame_count, 3);
             expect("wide PCM data before fmt", reader.info().data_offset, 32);
             std::vector<std::byte> left(sample_bytes), right(sample_bytes);
@@ -658,8 +634,7 @@ void test_large_planar_output(std::uint8_t channels, const wavplay::audio::Sampl
     const std::size_t source_start = source_bits == 16 ? 0 : source_bits == 24 ? 0x7fff00 : 0x7fffff00;
     TempFile file;
     wavplay::media::WavReader reader(file.write(wave({pcm_integer(channels, 48000, source_bits),
-        source_bits == 16 ? pcm16_ramp(channels, frames) : source_bits == 24 ?
-            pcm24_ramp(channels, frames, source_start) : pcm32_ramp(channels, frames, source_start)})));
+        pcm_ramp(channels, frames, source_bits, source_start)})));
     const std::size_t request_bytes = width * (frames + 1);
     constexpr std::uint8_t guard = 0xa5;
     Bytes left(1 + request_bytes, guard), right(3 + request_bytes, guard);
@@ -711,6 +686,8 @@ void test_all_integer_reader_outputs()
                 }
             }
             TempFile file;
+            const auto source_sample = bits == 16 ? wavplay::audio::int16_le :
+                bits == 24 ? wavplay::audio::int24_le : wavplay::audio::int32_le;
             wavplay::media::WavReader original(file.write(wave({pcm_integer(channels, 48000, bits), {"data", source}})));
             for (const auto output : integer_output_cases) {
                 const auto format = wavplay::asio::to_sample_format(output.type).value();
@@ -728,29 +705,8 @@ void test_all_integer_reader_outputs()
                     for (const auto byte : right) { expect("integer rejection preserves right", byte, guard); }
                     continue;
                 }
-                const auto count = frames * output.bytes;
-                Bytes left(count + output.bytes + 2, guard), right(count + output.bytes + 4, guard);
-                expect("all integer outputs read across staging boundaries", reader.read_planar(format,
-                    std::as_writable_bytes(std::span(left).subspan(1, count + output.bytes)),
-                    std::as_writable_bytes(std::span(right).subspan(3, count + output.bytes))), frames);
-                expect("all integer outputs reach EOF", reader.read_planar(format,
-                    std::as_writable_bytes(std::span(left).subspan(1, output.bytes)),
-                    std::as_writable_bytes(std::span(right).subspan(3, output.bytes))), 0);
-                for (std::size_t channel = 0; channel < 2; ++channel) {
-                    const auto& actual = channel == 0 ? left : right;
-                    const std::size_t prefix = channel == 0 ? 1 : 3;
-                    for (std::size_t byte = 0; byte < prefix; ++byte) { expect("integer output leading guard", actual[byte], guard); }
-                    for (std::size_t frame = 0; frame < frames; ++frame) {
-                        const auto offset = (frame * channels + (channels == 1 ? 0 : channel)) * sample_bytes;
-                        const auto expected = expected_integer_sample(source.data() + offset, bits, output);
-                        for (unsigned byte = 0; byte < output.bytes; ++byte) {
-                            expect("integer output bit pattern", actual[prefix + frame * output.bytes + byte], expected[byte]);
-                        }
-                    }
-                    for (std::size_t byte = prefix + count; byte < actual.size(); ++byte) {
-                        expect("integer output EOF and trailing guard", actual[byte], guard);
-                    }
-                }
+                check_oracle_planar_read(reader, source, source_sample, channels, output.type, true,
+                    "integer output bit pattern and guards");
             }
         }
     }
@@ -815,20 +771,17 @@ void test_extensible_reader()
     for (const auto sample : {int16_le, int24_le, int24_in32_le, int32_le}) {
         const auto valid = sample.valid_bits;
         const auto start = (std::uint64_t{1} << (valid - 1)) - 1;
-        const auto mask = (std::uint64_t{1} << valid) - 1;
         for (const auto channels : {std::uint8_t{1}, std::uint8_t{2}}) {
             for (const auto rate : supported_sample_rates) {
                 for (const auto channel_mask : {0U, channels == 1 ? 4U : 3U}) {
                     TempFile file;
-                    const auto data = sample == int24_in32_le ? pcm24_in32_ramp(channels, 3, start) :
-                        valid == 16 ? pcm16_ramp(channels, 3, start) :
-                        valid == 24 ? pcm24_ramp(channels, 3, start) : pcm32_ramp(channels, 3, start);
+                    const auto data = pcm_ramp(channels, 3, valid, start, sample == int24_in32_le);
                     const auto* path = file.write(wave({{"JUNK", {1, 2, 3}}, data,
                         extensible_pcm(channels, rate, valid, static_cast<std::uint8_t>(8 * sample.bytes()), channel_mask)}));
                     wavplay::media::WavReader reader(path);
                     expect("Extensible rate", reader.info().format.sample_rate, rate);
                     expect("Extensible channels", reader.info().format.channels, channels);
-                    expect("Extensible sample descriptor", static_cast<int>(reader.info().format.sample == sample), 1);
+                    expect_true("Extensible sample descriptor", reader.info().format.sample == sample);
                     expect("Extensible frame count", reader.info().frame_count, 3);
                     expect("Extensible data before fmt", reader.info().data_offset, 32);
                     for (const auto target : integer_output_cases) {
@@ -836,10 +789,10 @@ void test_extensible_reader()
                             target.big_endian ? std::endian::big : std::endian::little,
                             target.valid_bits == 8 * target.bytes ? BitAlignment::msb : BitAlignment::lsb};
                         auto cursor = reader.reopen();
-                        std::array<std::byte, 16> left, right;
-                        left.fill(std::byte{0xa5});
-                        right.fill(std::byte{0xa5});
                         if (target.valid_bits < valid) {
+                            std::array<std::byte, 16> left, right;
+                            left.fill(std::byte{0xa5});
+                            right.fill(std::byte{0xa5});
                             expect_throw<std::invalid_argument>("Extensible refuses precision loss before reading", [&] {
                                 (void)cursor.read_planar(output, std::span(left).first(12), std::span(right).first(12));
                             });
@@ -850,32 +803,12 @@ void test_extensible_reader()
                             }
                             continue;
                         }
-                        const auto count = 3 * output.bytes();
-                        expect("Extensible decoded frames", cursor.read_planar(output,
-                            std::span(left).subspan(1, count), std::span(right).subspan(1, count)), 3);
-                        for (std::size_t byte = 0; byte < left.size(); ++byte) {
-                            unsigned expected_left = 0xa5, expected_right = 0xa5;
-                            if (byte > 0 && byte <= count) {
-                                const auto frame = (byte - 1) / output.bytes();
-                                const auto bits = (start + frame) & mask;
-                                const auto other = channels == 1 ? bits : ~bits & mask;
-                                std::array<std::uint8_t, 4> packed_left{}, packed_right{};
-                                for (unsigned index = 0; index < valid / 8U; ++index) {
-                                    packed_left[index] = static_cast<std::uint8_t>(bits >> (8 * index));
-                                    packed_right[index] = static_cast<std::uint8_t>(other >> (8 * index));
-                                }
-                                const auto index = (byte - 1) % output.bytes();
-                                expected_left = expected_integer_sample(packed_left.data(), valid, target)[index];
-                                expected_right = expected_integer_sample(packed_right.data(), valid, target)[index];
-                            }
-                            expect("Extensible left value and guards", static_cast<unsigned>(left[byte]), expected_left);
-                            expect("Extensible right value and guards", static_cast<unsigned>(right[byte]), expected_right);
-                        }
-                        expect("Extensible EOF", cursor.read_planar(output,
-                            std::span(left).subspan(1, count), std::span(right).subspan(1, count)), 0);
+                        check_oracle_planar_read(cursor, data.payload, sample, channels, target.type, true,
+                            "Extensible value and guards");
                         cursor.seek_frame(2);
+                        std::array<std::byte, 8> left{}, right{};
                         expect("Extensible backward seek", cursor.read_planar(output,
-                            std::span(left).subspan(1, output.bytes()), std::span(right).subspan(1, output.bytes())), 1);
+                            std::span(left).first(output.bytes()), std::span(right).first(output.bytes())), 1);
                         expect("Extensible original cursor retained", reader.remaining_frames(), 3);
                     }
                 }
@@ -884,45 +817,66 @@ void test_extensible_reader()
     }
 }
 
+// Header and late sample bytes are locked after initial validation. Reopen must
+// reuse validation without re-reading the header, while later data I/O still
+// fails and closes only that cursor.
+void check_protected_reopen_and_failure(const Bytes& wav, const wavplay::audio::SampleFormat& source_sample,
+    const wavplay::audio::SampleFormat& output, std::uint8_t channels, std::size_t frames,
+    std::optional<std::uint8_t> first_left_high_byte = std::nullopt)
+{
+    TempFile file;
+    const auto* path = file.write(wav);
+    {
+        wavplay::media::WavReader original(path);
+        expect("protected WAV denies writing", probe_file_access(path, GENERIC_WRITE), ERROR_SHARING_VIOLATION);
+        expect("protected WAV denies deletion", probe_file_access(path, DELETE), ERROR_SHARING_VIOLATION);
+        const auto lock = open_read_handle(path);
+        const auto data = original.info().data_offset;
+        const auto last = data + (frames - 1) * channels * source_sample.bytes();
+        lock_file_bytes(lock.get(), 0, data);
+        lock_file_bytes(lock.get(), last, 4);
+        auto cursor = original.reopen();
+        expect_true("reopen retains source format", cursor.info().format.sample == source_sample);
+        expect("reopen retains total frames", cursor.remaining_frames(), frames);
+        std::vector<std::byte> left(output.bytes()), right(output.bytes());
+        expect("reopened first frame reuses protected metadata", cursor.read_planar(output, left, right), 1);
+        if (first_left_high_byte) {
+            expect("reopened first high byte", static_cast<unsigned>(left[3]), *first_left_high_byte);
+        }
+        expect("reopened cursor is independent", original.remaining_frames(), frames);
+        cursor.seek_frame(frames - 1);
+        expect_throw<std::system_error>("reopened data I/O remains checked", [&] {
+            (void)cursor.read_planar(output, left, right);
+        });
+        expect_throw<std::logic_error>("failed cursor cannot reopen", [&] { (void)cursor.reopen(); });
+        expect_throw<std::logic_error>("failed cursor cannot seek", [&] { cursor.seek_frame(0); });
+        auto batch = original.reopen();
+        std::vector<std::byte> many_left(frames * output.bytes()), many_right(frames * output.bytes());
+        expect_throw<std::system_error>("failure after several staging reads", [&] {
+            (void)batch.read_planar(output, many_left, many_right);
+        });
+        expect_throw<std::logic_error>("partially read cursor is closed", [&] { (void)batch.reopen(); });
+        expect("original survives independent cursor failure", original.read_planar(output, left, right), 1);
+    }
+    expect("all handles released", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
+}
+
 void test_extensible_validated_reopen()
 {
     for (const auto channels : {std::uint8_t{1}, std::uint8_t{2}}) {
-        TempFile file;
         constexpr std::size_t frames = 4099;
-        const auto* path = file.write(wave({extensible_pcm(channels, 48000, 24, 32), pcm24_in32_ramp(channels, frames, 0x7fffff)}));
-        {
-            wavplay::media::WavReader original(path);
-            expect("Extensible scanned file denies writing", probe_file_access(path, GENERIC_WRITE), ERROR_SHARING_VIOLATION);
-            expect("Extensible scanned file denies deletion", probe_file_access(path, DELETE), ERROR_SHARING_VIOLATION);
-            const auto handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-            if (handle == INVALID_HANDLE_VALUE) {
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "open Extensible validation lock");
-            }
-            const std::unique_ptr<void, decltype(&CloseHandle)> lock(handle, &CloseHandle);
-            const auto data = static_cast<DWORD>(original.info().data_offset);
-            const auto last = data + static_cast<DWORD>((frames - 1) * channels * 4);
-            // Header and late PCM are inaccessible to reads after validation.
-            // Reopen must reuse both validations, while later PCM I/O still fails.
-            if (!LockFile(lock.get(), 0, 0, data, 0) || !LockFile(lock.get(), last, 0, 4, 0)) {
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock validated Extensible data");
-            }
-            auto cursor = original.reopen();
-            expect("Extensible reopen retains source format",
-                static_cast<int>(cursor.info().format.sample == wavplay::audio::int24_in32_le), 1);
-            expect("Extensible reopen retains total frames", cursor.remaining_frames(), frames);
-            std::array<std::byte, 4> left{}, right{};
-            expect("Extensible reopened first frame", cursor.read_planar(wavplay::audio::int32_le, left, right), 1);
-            expect("Extensible reopened first high byte", static_cast<unsigned>(left[3]), 0x7f);
-            expect("Extensible reopened cursor is independent", original.remaining_frames(), frames);
-            cursor.seek_frame(frames - 1);
-            expect_throw<std::system_error>("Extensible reopened data I/O remains checked", [&] {
-                (void)cursor.read_planar(wavplay::audio::int32_le, left, right);
-            });
-            expect_throw<std::logic_error>("Extensible failed cursor cannot reopen", [&] { (void)cursor.reopen(); });
-            expect("Extensible original survives reopened failure", original.read_planar(wavplay::audio::int32_le, left, right), 1);
-        }
-        expect("Extensible handles released", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
+        check_protected_reopen_and_failure(
+            wave({extensible_pcm(channels, 48000, 24, 32), pcm24_in32_ramp(channels, frames, 0x7fffff)}),
+            wavplay::audio::int24_in32_le, wavplay::audio::int32_le, channels, frames, 0x7f);
     }
+}
+
+void reject_dirty_unused_bit(std::uint8_t channels, const Chunk& valid_data, std::size_t offset, unsigned bit,
+    const char* name)
+{
+    auto invalid = valid_data;
+    invalid.payload[offset] = static_cast<std::uint8_t>(1U << bit);
+    expect_wav_rejected(name, wave({extensible_pcm(channels, 48000, 24, 32), invalid}));
 }
 
 void test_extensible_unused_bit_boundaries()
@@ -937,20 +891,14 @@ void test_extensible_unused_bit_boundaries()
             expect("short unused-bit validation preserves frame count", reader.remaining_frames(), frames);
             if (frames == 0) { continue; }
             for (unsigned bit = 0; bit < 8; ++bit) {
-                auto invalid = data;
-                invalid.payload[invalid.payload.size() - 4] = static_cast<std::uint8_t>(1U << bit);
-                expect_wav_rejected("each unused tail bit is rejected",
-                    wave({extensible_pcm(channels, 48000, 24, 32), invalid}));
+                reject_dirty_unused_bit(channels, data, data.payload.size() - 4, bit, "each unused tail bit is rejected");
             }
         }
         // Check every lane's mask independently; no other low byte is nonzero.
         const auto data = pcm24_in32_ramp(channels, 8, 0x7ffffc);
         for (std::size_t lane = 0; lane < 4; ++lane) {
             for (unsigned bit = 0; bit < 8; ++bit) {
-                auto invalid = data;
-                invalid.payload[4 * lane] = static_cast<std::uint8_t>(1U << bit);
-                expect_wav_rejected("each unused vector lane bit is rejected",
-                    wave({extensible_pcm(channels, 48000, 24, 32), invalid}));
+                reject_dirty_unused_bit(channels, data, 4 * lane, bit, "each unused vector lane bit is rejected");
             }
         }
     }
@@ -981,10 +929,8 @@ void test_extensible_validation_reads()
             }
             for (const auto& [offset, bit] : {std::pair{WavReader::validation_bytes - 4, 0U},
                 std::pair{WavReader::validation_bytes, 7U}, std::pair{data.payload.size() - 4, 3U}}) {
-                auto invalid = data;
-                invalid.payload[offset] = static_cast<std::uint8_t>(1U << bit);
-                expect_wav_rejected("unused bits at a validation read boundary or in a short tail",
-                    wave({extensible_pcm(channels, 48000, 24, 32), invalid}));
+                reject_dirty_unused_bit(channels, data, offset, bit,
+                    "unused bits at a validation read boundary or in a short tail");
             }
         }
     }
@@ -1065,14 +1011,7 @@ void test_thread_error_mode_restored_on_failure()
         }
         {
             wavplay::media::WavReader reader(path);
-            const auto handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-            if (handle == INVALID_HANDLE_VALUE) {
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "open read failure lock");
-            }
-            const std::unique_ptr<void, decltype(&CloseHandle)> lock(handle, &CloseHandle);
-            if (!LockFile(lock.get(), static_cast<DWORD>(reader.info().data_offset), 0, 4, 0)) {
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock reader frame");
-            }
+            const auto lock = lock_file_range(path, reader.info().data_offset, 4);
             std::array<std::int16_t, 1> left{}, right{};
             expect_throw<std::system_error>("locked read", [&] { (void)read_pcm16(reader, left, right); });
             expect("a failed read restores the mode", GetThreadErrorMode(), mode);
@@ -1088,15 +1027,9 @@ void test_thread_error_mode_restored_on_failure()
     }
 }
 
-// This process's file read requests so far. The counter is process-wide; the
-// wav_reader suite reads files only on the thread that runs the case.
 std::uint64_t read_operations()
 {
-    IO_COUNTERS counters{};
-    if (!GetProcessIoCounters(GetCurrentProcess(), &counters)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "GetProcessIoCounters");
-    }
-    return counters.ReadOperationCount;
+    return process_io_counters().ReadOperationCount;
 }
 
 void test_planar_arithmetic_boundaries()
@@ -1250,12 +1183,7 @@ void test_borrowed_staging_lifetime()
     check_read(stereo, total, 1, 0);
 
     auto failed = stereo.reopen();
-    const auto handle = CreateFileW(stereo_path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "open borrowed staging failure lock");
-    }
-    const std::unique_ptr<void, decltype(&CloseHandle)> lock(handle, &CloseHandle);
-    lock_rf64_bytes(lock.get(), failed.info().data_offset + WavReader::staging_bytes, 4);
+    const auto lock = lock_file_range(stereo_path, failed.info().data_offset + WavReader::staging_bytes, 4);
     expect_throw<std::system_error>("borrowed staging failure after a completed batch", [&] {
         check_read(failed, 0, batch_frames + 1, batch_frames + 1);
     });
@@ -1270,7 +1198,7 @@ void check_float_reader(std::uint8_t channels, std::uint32_t rate, const Chunk& 
     TempFile file;
     const auto source = float32_ramp(channels, frames);
     wavplay::media::WavReader original(file.write(wave({{"JUNK", {1, 2, 3}}, source, fmt, fact(static_cast<std::uint32_t>(frames))})));
-    expect("Float32 descriptor", static_cast<int>(original.info().format.sample == float32_le), 1);
+    expect_true("Float32 descriptor", original.info().format.sample == float32_le);
     expect("Float32 channels", original.info().format.channels, channels);
     expect("Float32 rate", original.info().format.sample_rate, rate);
     expect("Float32 frame count", original.info().frame_count, frames);
@@ -1278,29 +1206,16 @@ void check_float_reader(std::uint8_t channels, std::uint32_t rate, const Chunk& 
         const SampleFormat output{SampleKind::floating_point, target.bytes, static_cast<std::uint8_t>(8 * target.bytes),
             target.big_endian ? std::endian::big : std::endian::little};
         auto cursor = original.reopen();
-        const auto count = frames * target.bytes;
-        Bytes left(count + target.bytes + 2, 0xa5), right(count + target.bytes + 4, 0xa5);
-        const auto left_span = std::as_writable_bytes(std::span(left).subspan(1, count + target.bytes));
-        const auto right_span = std::as_writable_bytes(std::span(right).subspan(3, count + target.bytes));
-        expect("Float32 requested frames and short EOF", cursor.read_planar(output, left_span, right_span), frames);
-        expect("Float32 EOF", cursor.read_planar(output, left_span, right_span), 0);
-        for (std::size_t channel = 0; channel < 2; ++channel) {
-            const auto& actual = channel == 0 ? left : right;
-            const std::size_t prefix = channel == 0 ? 1 : 3;
-            for (std::size_t byte = 0; byte < actual.size(); ++byte) {
-                unsigned expected = 0xa5;
-                if (byte >= prefix && byte < prefix + count) {
-                    const auto frame = (byte - prefix) / target.bytes;
-                    const auto source_offset = (frame * channels + (channels == 1 ? 0 : channel)) * 4;
-                    expected = expected_float_sample(source.payload.data() + source_offset, 32, target, true)[(byte - prefix) % target.bytes];
-                }
-                if (actual[byte] != expected) { expect("Float32 bit pattern and output guards", actual[byte], expected); }
-            }
-        }
+        check_oracle_planar_read(cursor, source.payload, float32_le, channels, target.type, true,
+            "Float32 bit pattern and output guards");
         cursor.seek_frame(1); // Negative zero, including its sign in widened output.
-        expect("Float32 seek", cursor.read_planar(output, left_span.first(target.bytes), right_span.first(target.bytes)), 1);
+        std::array<std::byte, 8> left{}, right{};
+        expect("Float32 seek", cursor.read_planar(output, std::span(left).first(target.bytes),
+            std::span(right).first(target.bytes)), 1);
         const auto expected = expected_float_sample(source.payload.data() + channels * 4, 32, target, true);
-        for (std::size_t byte = 0; byte < target.bytes; ++byte) { expect("Float32 sought signed zero", left[1 + byte], expected[byte]); }
+        for (std::size_t byte = 0; byte < target.bytes; ++byte) {
+            expect("Float32 sought signed zero", static_cast<std::uint8_t>(left[byte]), expected[byte]);
+        }
         expect("Float32 reopened cursors are independent", original.remaining_frames(), frames);
     }
 }
@@ -1330,44 +1245,14 @@ void test_float_readers()
 
 void test_float_reopen_and_failure()
 {
+    const auto output = *wavplay::asio::to_sample_format(ASIOSTFloat64MSB);
     for (const bool extensible : {false, true}) {
         for (const auto channels : {std::uint8_t{1}, std::uint8_t{2}}) {
-            TempFile file;
             const auto fmt = extensible ? extensible_float32(channels, 48000) : float32(channels, 48000);
             constexpr std::size_t frames = 4099;
-            const auto* path = file.write(wave({fmt, fact(static_cast<std::uint32_t>(frames)), float32_ramp(channels, frames)}));
-            {
-                wavplay::media::WavReader original(path);
-                expect("Float32 protects against writes", probe_file_access(path, GENERIC_WRITE), ERROR_SHARING_VIOLATION);
-                expect("Float32 protects against deletion", probe_file_access(path, DELETE), ERROR_SHARING_VIOLATION);
-                const auto handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-                if (handle == INVALID_HANDLE_VALUE) {
-                    throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "open Float32 read lock");
-                }
-                const std::unique_ptr<void, decltype(&CloseHandle)> lock(handle, &CloseHandle);
-                const auto data = static_cast<DWORD>(original.info().data_offset);
-                const auto final_sample = data + static_cast<DWORD>((frames - 1) * channels * 4);
-                if (!LockFile(lock.get(), 0, 0, data, 0) || !LockFile(lock.get(), final_sample, 0, 4, 0)) {
-                    throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock Float32 metadata and final sample");
-                }
-                auto cursor = original.reopen();
-                std::array<std::byte, 8> left{}, right{};
-                const auto output = *wavplay::asio::to_sample_format(ASIOSTFloat64MSB);
-                expect("Float32 reuses protected fmt and fact metadata", cursor.read_planar(output, left, right), 1);
-                expect("Float32 independent cursor", original.remaining_frames(), frames);
-                cursor.seek_frame(frames - 1);
-                expect_throw<std::system_error>("Float32 later I/O failure", [&] { (void)cursor.read_planar(output, left, right); });
-                expect_throw<std::logic_error>("Float32 failed reader cannot reopen", [&] { (void)cursor.reopen(); });
-                expect_throw<std::logic_error>("Float32 failed reader cannot seek", [&] { cursor.seek_frame(0); });
-                auto batch = original.reopen();
-                std::vector<std::byte> many_left(frames * 8), many_right(frames * 8);
-                expect_throw<std::system_error>("Float32 failure after several staging reads", [&] {
-                    (void)batch.read_planar(output, many_left, many_right);
-                });
-                expect_throw<std::logic_error>("Float32 partially read cursor is closed", [&] { (void)batch.reopen(); });
-                expect("Float32 original survives independent cursor failure", original.read_planar(output, left, right), 1);
-            }
-            expect("Float32 all handles released", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
+            check_protected_reopen_and_failure(
+                wave({fmt, fact(static_cast<std::uint32_t>(frames)), float32_ramp(channels, frames)}),
+                wavplay::audio::float32_le, output, channels, frames);
         }
     }
 }
@@ -1415,21 +1300,17 @@ void test_rf64_large_data_and_seeks()
             expect("RF64 refused seeks retain position", reader.remaining_frames(), 3);
             check_rf64_read(reader, last, source, channels, true);
             reader.seek_frame(frames);
-            expect("RF64 direct seek to large EOF", static_cast<int>(reader.at_end()), 1);
+            expect_true("RF64 direct seek to large EOF", reader.at_end());
             reader.seek_frame(0);
-            const auto handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-            if (handle == INVALID_HANDLE_VALUE) {
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "open RF64 metadata lock");
-            }
-            const std::unique_ptr<void, decltype(&CloseHandle)> lock(handle, &CloseHandle);
-            lock_rf64_bytes(lock.get(), 0, data_offset);
+            const auto lock = open_read_handle(path);
+            lock_file_bytes(lock.get(), 0, data_offset);
             auto cursor = reader.reopen();
             expect("RF64 reopen keeps 64-bit frame count", cursor.remaining_frames(), frames);
             expect("RF64 reopen reuses protected ds64/fmt/fact", cursor.info().data_offset, data_offset);
             check_rf64_read(cursor, first, source, channels);
             expect("RF64 reopening retains independent original cursor", reader.remaining_frames(), frames);
             const auto last_offset = data_offset + (frames - 1) * frame_bytes;
-            lock_rf64_bytes(lock.get(), last_offset, frame_bytes);
+            lock_file_bytes(lock.get(), last_offset, frame_bytes);
             cursor.seek_frame(frames - 1);
             std::array<std::byte, 8> left{}, right{};
             expect_throw<std::system_error>("RF64 high-offset read failure is detected", [&] {
@@ -1471,9 +1352,10 @@ int wavplay_test::run_wav_reader_tests()
     suite.run("Float32 normal/Extensible formats, masks, all rates, special values and staged reads", test_float_readers);
     suite.run("Float32 protected metadata reuse and independent read failure", test_float_reopen_and_failure);
     suite.run("RF64 sparse large data, 64-bit seek, EOF and protected reopen", test_rf64_large_data_and_seeks);
-    const auto check_pair = [](const wavplay::audio::SampleFormat& output, const Bytes& left, const Bytes& right) {
-        test_planar_output(2, output, left, right);
-        test_planar_output(1, output, left, right);
+    const auto check_pair = [](const wavplay::audio::SampleFormat& output, const Bytes& left, const Bytes& right,
+                               std::uint8_t source_bits = 16) {
+        test_planar_output(2, output, left, right, source_bits);
+        test_planar_output(1, output, left, right, source_bits);
     };
     suite.run("PCM16 to Int16 LE output", [&] {
         check_pair(wavplay::audio::int16_le, {0x00, 0x80, 0x34, 0x12, 0xff, 0xff},
@@ -1489,22 +1371,18 @@ int wavplay_test::run_wav_reader_tests()
     });
     suite.run("partial output samples, unequal and overlapping buffers leave the reader unchanged", test_partial_output_samples);
     suite.run("all 14 integer outputs preserve signed samples across staged reads", test_all_integer_reader_outputs);
-    suite.run("PCM24 samples to packed 24-bit output", [] {
-        for (const auto channels : {std::uint8_t{1}, std::uint8_t{2}}) {
-            test_planar_output(channels, wavplay::audio::int24_le, {0, 0, 0x80, 0x56, 0x34, 0x12, 0xff, 0xff, 0xff},
-                {0xff, 0xff, 0x7f, 0xba, 0xdc, 0xfe, 0, 0, 0}, 24);
-        }
+    suite.run("PCM24 samples to packed 24-bit output", [&] {
+        check_pair(wavplay::audio::int24_le, {0, 0, 0x80, 0x56, 0x34, 0x12, 0xff, 0xff, 0xff},
+            {0xff, 0xff, 0x7f, 0xba, 0xdc, 0xfe, 0, 0, 0}, 24);
     });
-    suite.run("PCM24 samples to 32-bit output", [] {
-        for (const auto channels : {std::uint8_t{1}, std::uint8_t{2}}) {
-            test_planar_output(channels, wavplay::audio::int32_le, {0, 0, 0, 0x80, 0, 0x56, 0x34, 0x12, 0, 0xff, 0xff, 0xff},
-                {0, 0xff, 0xff, 0x7f, 0, 0xba, 0xdc, 0xfe, 0, 0, 0, 0}, 24);
-        }
+    suite.run("PCM24 samples to 32-bit output", [&] {
+        check_pair(wavplay::audio::int32_le, {0, 0, 0, 0x80, 0, 0x56, 0x34, 0x12, 0, 0xff, 0xff, 0xff},
+            {0, 0xff, 0xff, 0x7f, 0, 0xba, 0xdc, 0xfe, 0, 0, 0, 0}, 24);
     });
-    suite.run("PCM32 samples preserve all bits in 32-bit output", [] {
+    suite.run("PCM32 samples preserve all bits in 32-bit output", [&] {
+        check_pair(wavplay::audio::int32_le, {0, 0, 0, 0x80, 0x78, 0x56, 0x34, 0x12, 0xff, 0xff, 0xff, 0xff},
+            {0xff, 0xff, 0xff, 0x7f, 0x98, 0xba, 0xdc, 0xfe, 0, 0, 0, 0}, 32);
         for (const auto channels : {std::uint8_t{1}, std::uint8_t{2}}) {
-            test_planar_output(channels, wavplay::audio::int32_le, {0, 0, 0, 0x80, 0x78, 0x56, 0x34, 0x12, 0xff, 0xff, 0xff, 0xff},
-                {0xff, 0xff, 0xff, 0x7f, 0x98, 0xba, 0xdc, 0xfe, 0, 0, 0, 0}, 32);
             test_large_planar_output(channels, wavplay::audio::int32_le, 4, 32);
         }
     });
@@ -1523,18 +1401,15 @@ int wavplay_test::run_wav_reader_tests()
     suite.run("packed 24-bit I/O failure requires reopening", [] { test_read_failure(wavplay::audio::int24_le); });
     suite.run("32-bit I/O failure requires reopening", [] { test_read_failure(wavplay::audio::int32_le); });
 
-    const auto reject = [&](const char* name, const Bytes& bytes) {
-        suite.run(name, [&] { expect_wav_rejected(name, bytes); });
-    };
     for (const auto channels : {std::uint8_t{1}, std::uint8_t{2}}) {
         const auto valid_data = pcm24_in32_ramp(channels, 4099, 0x7ffff0);
         for (const auto offset : {std::size_t{0}, std::size_t{4}, wavplay::media::WavReader::staging_bytes - 4,
             wavplay::media::WavReader::staging_bytes, valid_data.payload.size() - 4}) {
             for (unsigned bit = 0; bit < 8; ++bit) {
-                auto invalid_data = valid_data;
-                invalid_data.payload[offset] = static_cast<std::uint8_t>(1U << bit);
-                reject("Extensible unused bits rejected at first, staging boundary and final samples",
-                    wave({extensible_pcm(channels, 48000, 24, 32), invalid_data}));
+                suite.run("Extensible unused bits rejected at first, staging boundary and final samples", [&] {
+                    reject_dirty_unused_bit(channels, valid_data, offset, bit,
+                        "Extensible unused bits rejected at first, staging boundary and final samples");
+                });
             }
         }
     }

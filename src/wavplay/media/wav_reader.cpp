@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstddef>
 #include <limits>
 #include <memory>
@@ -65,9 +66,7 @@ void validate_unused_bits(ReadOnlyFile& file, const WavInfo& info)
 // outline this helper and add a call plus register saves to every refill.
 [[msvc::forceinline]] void check_planar_blocks(const audio::PlanarBlocks& target, std::size_t sample_bytes)
 {
-    if (target.frames == 0) {
-        return;
-    }
+    assert(target.frames != 0);
     unsigned __int64 block_bytes_high;
     const auto block_bytes = _umul128(target.block_frames, sample_bytes, &block_bytes_high);
     if (!target.left || !target.right || target.block_frames == 0 ||
@@ -95,14 +94,14 @@ void validate_unused_bits(ReadOnlyFile& file, const WavInfo& info)
     if (extent > max_address - left || extent > max_address - right) {
         throw std::invalid_argument("Planar address range overflows");
     }
-    if (left < right + extent && right < left + extent) {
+    const auto distance = left < right ? right - left : left - right;
+    if (distance < extent) {
         // Strided channel hulls may overlap while their actual block payloads
         // remain disjoint (for example L32|R32 in one 64-byte slot). A full
         // block of either channel must fit between every pair of the other's
         // block starts, including a neighbouring slot. For interleaved hulls,
         // require that spacing even when this read starts or ends mid-block.
         // Disjoint hulls above retain the exact-range partial-read contract.
-        const auto distance = left < right ? right - left : left - right;
         const auto phase = distance % target.stride;
         if (phase < block_bytes || target.stride - phase < block_bytes) {
             throw std::invalid_argument("Channel blocks overlap");
@@ -200,10 +199,10 @@ std::size_t WavReader::read_planar(const audio::PlanarConverter& converter,
 std::size_t WavReader::read_checked_planar(const audio::PlanarConverter& converter,
     const audio::PlanarBlocks& target, StagingBuffer staging)
 {
-    check_planar_blocks(target, converter.output_sample_bytes());
     if (target.frames == 0) {
         return 0;
     }
+    check_planar_blocks(target, converter.output_sample_bytes());
     const auto frames = static_cast<std::size_t>(std::min<std::uint64_t>(target.frames, remaining_frames_));
     if (frames == 0) {
         return 0;

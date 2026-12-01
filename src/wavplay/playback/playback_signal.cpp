@@ -31,8 +31,8 @@ std::expected<PlaybackSignal::Token, PlaybackResult> PlaybackSignal::try_begin(s
         // A notification may arrive after play() checked the idle state,
         // while it is reopening the file. Never erase that fault on resume.
         if (previous_idle && same_request(observed, previous_idle) && observed != previous_idle) {
-            if (const auto fault = idle_fault(previous_idle)) {
-                return std::unexpected(*fault);
+            if (const auto result = result_of(observed); !is_clean_stop(result)) {
+                return std::unexpected(result);
             }
             throw std::logic_error(failed_while_idle);
         }

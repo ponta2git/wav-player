@@ -90,7 +90,7 @@ void test_error_names()
         {ASE_SPNotAdvancing, "ASE_SPNotAdvancing"}, {ASE_NoClock, "ASE_NoClock"}, {ASE_NoMemory, "ASE_NoMemory"}};
     for (const auto& [code, name] : named) {
         if (error_name(code) != name) {
-            throw std::runtime_error("Wrong name for ASIOError " + std::to_string(code));
+            fail("Wrong name for ASIOError " + std::to_string(code));
         }
     }
     for (const long code : {ASE_NotPresent - 1L, ASE_NoMemory + 1L, 1L, ASE_SUCCESS + 1L,
@@ -115,7 +115,7 @@ void test_error_names()
         {failure(std::numeric_limits<long>::min(), "ASIO stop failed"), "ASIO stop failed: Unknown (-2147483648)"}};
     for (const auto& [actual, expected] : messages) {
         if (actual != expected) {
-            throw std::runtime_error("Unexpected driver failure message: " + actual);
+            fail("Unexpected driver failure message: " + actual);
         }
     }
 }
@@ -184,8 +184,8 @@ void test_probe()
     driver.buffer_size = {32, 1024, 128, -1};
 
     const auto result = probe(driver);
-    expect("host window passed to init", static_cast<int>(driver.host == GetDesktopWindow()), 1);
-    expect("current clock", static_cast<int>(result.sample_rate == 88200), 1);
+    expect_true("host window passed to init", driver.host == GetDesktopWindow());
+    expect_true("current clock", result.sample_rate == 88200);
     expect("output channels", result.output_channels, 8);
     expect("output 1 format", result.output_types[0], static_cast<long>(ASIOSTInt32LSB));
     expect("output 2 format", result.output_types[1], static_cast<long>(ASIOSTFloat32MSB));
@@ -198,7 +198,7 @@ void test_probe()
     driver.right_type = ASIOSTInt32LSB;
     driver.sample_rate = 44100;
     const auto reopened = probe(driver);
-    expect("fresh clock on reopen", static_cast<int>(reopened.sample_rate == 44100), 1);
+    expect_true("fresh clock on reopen", reopened.sample_rate == 44100);
     expect("fresh output 2 format", reopened.output_types[1], static_cast<long>(ASIOSTInt32LSB));
     expect("same CLSID reopened", driver.inits, 2);
     driver.check_probe_closed();
@@ -212,12 +212,12 @@ void test_open_failures()
             probe(driver, clsid);
         } catch (const std::runtime_error& error) {
             if (std::string_view(error.what()).find(reason) == std::string_view::npos) {
-                throw std::runtime_error("Missing failure reason: " + std::string(error.what()));
+                fail("Missing failure reason: " + std::string(error.what()));
             }
             driver.check_probe_closed();
             return;
         }
-        throw std::runtime_error("Opening the selected device unexpectedly succeeded");
+        fail("Opening the selected device unexpectedly succeeded");
     };
     expect_reason(missing, "Selected CLSID is absent");
     expect("missing CLSID attempts", driver.attempts, 1);
@@ -259,7 +259,7 @@ void test_query_failures()
 void test_explicit_clsid()
 {
     const auto parsed = wavplay::asio::parse_driver_clsid(L"{76543210-89ab-CDEF-8123-456789abcdef}");
-    expect("parsed selected CLSID", static_cast<int>(IsEqualCLSID(parsed, selected)), 1);
+    expect_true("parsed selected CLSID", IsEqualCLSID(parsed, selected) != FALSE);
     for (const auto* input : {L"", L"WAV.Player", L"{76543210-89ab-CDEF-8123-456789abcdef}suffix"}) {
         expect_throw<std::invalid_argument>("invalid CLSID", [=] { (void)wavplay::asio::parse_driver_clsid(input); });
     }
@@ -275,7 +275,7 @@ void test_existing_apartments()
         probe(driver);
         const bool caller_sta_preserved = in_sta();
         CoUninitialize();
-        expect("nested session preserved caller STA", static_cast<int>(caller_sta_preserved), 1);
+        expect_true("nested session preserved caller STA", caller_sta_preserved);
         driver.check_probe_closed();
     }
 
@@ -287,7 +287,7 @@ void test_existing_apartments()
     const auto result = CoGetApartmentType(&apartment, &qualifier);
     CoUninitialize();
     expect("incompatible caller apartment still initialized", result, S_OK);
-    expect("incompatible caller apartment preserved", static_cast<int>(apartment), static_cast<int>(APTTYPE_MTA));
+    expect("incompatible caller apartment preserved", apartment, APTTYPE_MTA);
     expect("no activation from MTA", driver.attempts, attempts);
 }
 
@@ -346,7 +346,7 @@ void test_teardown_report()
         reported.append(chunk, count);
     }
     if (reported != "Failed to restore original ASIO sample rate: setSampleRate failed: ASE_InvalidMode (-997)\r\n") {
-        throw std::runtime_error("Unexpected teardown report on standard error: " + reported);
+        fail("Unexpected teardown report on standard error: " + reported);
     }
     for (const HANDLE unusable : {HANDLE{}, INVALID_HANDLE_VALUE}) {
         destroy_unrestorable(unusable);

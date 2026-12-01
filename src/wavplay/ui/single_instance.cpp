@@ -3,13 +3,11 @@
 
 #include <sddl.h>
 
-#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "user32.lib")
@@ -30,12 +28,12 @@ std::wstring object_name(std::wstring_view scope)
     DWORD size{};
     (void)GetTokenInformation(token, TokenUser, nullptr, 0, &size);
     if (!size) { core::throw_last_error("GetTokenInformation(single instance size)"); }
-    std::vector<std::byte> storage(size);
-    if (!GetTokenInformation(token, TokenUser, storage.data(), size, &size)) {
+    const auto storage = std::make_unique_for_overwrite<std::byte[]>(size);
+    if (!GetTokenInformation(token, TokenUser, storage.get(), size, &size)) {
         core::throw_last_error("GetTokenInformation(single instance user)");
     }
     PWSTR raw_sid{};
-    const auto* user = reinterpret_cast<const TOKEN_USER*>(storage.data());
+    const auto* user = reinterpret_cast<const TOKEN_USER*>(storage.get());
     if (!ConvertSidToStringSidW(user->User.Sid, &raw_sid)) {
         core::throw_last_error("ConvertSidToStringSidW(single instance)");
     }
@@ -86,20 +84,27 @@ struct SingleInstance::Impl {
 
     explicit Impl(std::wstring_view scope)
     {
-        const auto name = object_name(scope);
-        mutex.reset(CreateMutexExW(nullptr, (name + L".owner").c_str(), 0,
+        auto name = object_name(scope);
+        const auto base = name.size();
+        name.reserve(base + 9); // Longest suffix is ".activate" (9 chars).
+        const auto child_name = [&](const wchar_t* suffix) {
+            name.resize(base);
+            name += suffix;
+            return name.c_str();
+        };
+        mutex.reset(CreateMutexExW(nullptr, child_name(L".owner"), 0,
             SYNCHRONIZE | MUTEX_MODIFY_STATE));
         if (!mutex) { core::throw_last_error("CreateMutexExW(single instance)"); }
-        ready.reset(CreateEventExW(nullptr, (name + L".ready").c_str(), CREATE_EVENT_MANUAL_RESET,
+        ready.reset(CreateEventExW(nullptr, child_name(L".ready"), CREATE_EVENT_MANUAL_RESET,
             SYNCHRONIZE | EVENT_MODIFY_STATE));
         if (!ready) { core::throw_last_error("CreateEventExW(single instance)"); }
         mapping.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
-            sizeof(SharedWindow), (name + L".window").c_str()));
+            sizeof(SharedWindow), child_name(L".window")));
         if (!mapping) { core::throw_last_error("CreateFileMappingW(single instance)"); }
         shared.reset(static_cast<SharedWindow*>(MapViewOfFile(mapping.get(), FILE_MAP_READ | FILE_MAP_WRITE,
             0, 0, sizeof(SharedWindow))));
         if (!shared) { core::throw_last_error("MapViewOfFile(single instance)"); }
-        message = RegisterWindowMessageW((name + L".activate").c_str());
+        message = RegisterWindowMessageW(child_name(L".activate"));
         if (!message) { core::throw_last_error("RegisterWindowMessageW(single instance)"); }
     }
 
@@ -203,8 +208,9 @@ void SingleInstance::attach(HWND window)
 {
     DWORD process{};
     const auto thread = GetWindowThreadProcessId(window, &process);
-    if (!impl_->owns || impl_->owner_thread != GetCurrentThreadId() || !window ||
-        thread != GetCurrentThreadId() || process != GetCurrentProcessId()) {
+    const auto current_thread = GetCurrentThreadId();
+    if (!impl_->owns || impl_->owner_thread != current_thread || !window ||
+        thread != current_thread || process != GetCurrentProcessId()) {
         throw std::logic_error("Single-instance window must belong to the owning UI thread");
     }
     impl_->window = window;

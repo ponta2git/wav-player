@@ -113,7 +113,7 @@ inline void check_heard(const DacQueueAsio& driver, const Bytes& pcm, std::size_
                     ++leading_silence;
                 }
             } else {
-                expect("no silent hole within a resumed stream", static_cast<int>(trailing_silence), 0);
+                expect_true("no silent hole within a resumed stream", !trailing_silence);
                 audio = true;
             }
         }
@@ -146,8 +146,8 @@ inline void clear_capture(DacQueueAsio& driver)
 
 inline Chunk source_ramp(std::uint8_t channels, std::size_t frames, std::uint8_t source_bits)
 {
-    return source_bits == 16 ? pcm16_ramp(channels, frames, 0x1234) : source_bits == 24 ?
-        pcm24_ramp(channels, frames, 0x7fff80) : pcm32_ramp(channels, frames, 0x7fffff80);
+    const std::size_t start = source_bits == 16 ? 0x1234 : source_bits == 24 ? 0x7fff80 : 0x7fffff80;
+    return pcm_ramp(channels, frames, source_bits, start);
 }
 
 inline Bytes source_wave(std::uint8_t channels, std::size_t frames, std::uint8_t source_bits, bool extensible24_in32)
@@ -163,31 +163,32 @@ inline void test_stop_boundaries(std::uint8_t source_bits = 16, bool extensible2
 {
     constexpr std::size_t frames = 7 * DacQueueAsio::block + 11;
     const auto data = source_ramp(2, frames, source_bits);
+    TempFile file;
+    const auto* path = file.write(source_wave(2, frames, source_bits, extensible24_in32));
     for (const auto position : {DacQueueAsio::Position::advancing, DacQueueAsio::Position::zero, DacQueueAsio::Position::unsupported}) {
         for (const auto type : output_types) {
             if (source_bits > integer_output_case(type).valid_bits) { continue; }
             for (const std::uint64_t boundary : {0ULL, 3ULL * DacQueueAsio::block, 7ULL * DacQueueAsio::block,
                      static_cast<unsigned long long>(frames)}) {
-                TempFile file;
-                wavplay::playback::TrackPlayer playback(file.write(source_wave(2, frames, source_bits, extensible24_in32)));
-                DacQueueAsio driver(position, static_cast<ASIOSampleType>(type));
+                wavplay::playback::TrackPlayer playback(path);
+                DacQueueAsio driver(position, type);
                 auto done = start(driver, playback);
                 submit_until(driver, boundary);
                 playback.request_stop();
-                expect("user Stop result without another callback", static_cast<int>(finish_without_callbacks(done)),
-                    static_cast<int>(wavplay::playback::PlaybackResult::stopped));
+                expect("user Stop result without another callback", finish_without_callbacks(done),
+                    wavplay::playback::PlaybackResult::stopped);
                 expect("Stop rewinds confirmed position", playback.position_frames(), 0);
                 expect("Stop called driver stop once", driver.stops, 1);
                 expect("Stop disposed buffers once", driver.disposals, 1);
-                expect("Stop output is a bounded WAV prefix", static_cast<int>(driver.heard.size() <= frames), 1);
+                expect_true("Stop output is a bounded WAV prefix", driver.heard.size() <= frames);
                 check_heard(driver, data.payload, driver.heard.size(), 3 * DacQueueAsio::block, true, source_bits / 8);
                 const auto heard = driver.heard.size();
                 driver.advance_dac_block();
                 expect("stopped driver emits no further samples", driver.heard.size(), heard);
                 clear_capture(driver);
                 done = start(driver, playback);
-                expect("Play after Stop completes from the beginning", static_cast<int>(finish(driver, done)),
-                    static_cast<int>(wavplay::playback::PlaybackResult::completed));
+                expect("Play after Stop completes from the beginning", finish(driver, done),
+                    wavplay::playback::PlaybackResult::completed);
                 expect("replayed position reaches EOF", playback.position_frames(), frames);
                 expect("restart has a fresh ASIO allocation", driver.creates, 2);
                 expect("restart disposes its ASIO allocation", driver.disposals, 2);
@@ -214,7 +215,7 @@ inline void test_pause_boundary(DacQueueAsio::Position position, ASIOSampleType 
     auto done = start(driver, playback, silence);
     submit_until(driver, boundary);
     playback.request_pause();
-    expect("pause result", static_cast<int>(finish(driver, done)), static_cast<int>(wavplay::playback::PlaybackResult::paused));
+    expect("pause result", finish(driver, done), wavplay::playback::PlaybackResult::paused);
     expect("retained source frame", playback.position_frames(), boundary);
     expect("pause stopped the driver", driver.stops, 1);
     expect("pause disposed the buffers", driver.disposals, 1);
@@ -223,13 +224,13 @@ inline void test_pause_boundary(DacQueueAsio::Position position, ASIOSampleType 
     driver.advance_dac_block();
     expect("paused device does not emit", driver.heard.size(), heard);
     done = start(driver, playback, silence);
-    expect("resume result", static_cast<int>(finish(driver, done)), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+    expect("resume result", finish(driver, done), wavplay::playback::PlaybackResult::completed);
     expect("final retained frame", playback.position_frames(), frames);
     expect("resume re-created buffers", driver.creates, 2);
     expect("resume re-started driver", driver.starts, 2);
     expect("all buffers disposed", driver.disposals, 2);
     check_heard(driver, data.payload, frames, silent_frames, false, source_bits / 8, channels);
-    expect("completed replay is a no-op", static_cast<int>(play_in_session(driver, playback)), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+    expect("completed replay is a no-op", play_in_session(driver, playback), wavplay::playback::PlaybackResult::completed);
     expect("completed replay did not start", driver.starts, 2);
 }
 
@@ -251,18 +252,18 @@ inline void test_short_endings(std::uint8_t source_bits = 16, bool extensible24_
         {3 * DacQueueAsio::block + 11, 3, 193, 3ms},
         {1, 0, 193, 3ms},
     };
-    for (const auto type : output_types) {
-        if (source_bits > integer_output_case(type).valid_bits) { continue; }
-        for (const auto& sample : cases) {
-            const auto data = source_ramp(2, sample.frames, source_bits);
-            TempFile file;
-            wavplay::playback::TrackPlayer playback(file.write(source_wave(2, sample.frames, source_bits, extensible24_in32)));
-            DacQueueAsio driver(DacQueueAsio::Position::zero, static_cast<ASIOSampleType>(type));
+    for (const auto& sample : cases) {
+        const auto data = source_ramp(2, sample.frames, source_bits);
+        TempFile file;
+        const auto* path = file.write(source_wave(2, sample.frames, source_bits, extensible24_in32));
+        for (const auto type : output_types) {
+            if (source_bits > integer_output_case(type).valid_bits) { continue; }
+            wavplay::playback::TrackPlayer playback(path);
+            DacQueueAsio driver(DacQueueAsio::Position::zero, type);
             driver.preroll_switches = sample.preroll;
             driver.latency = sample.latency;
             auto done = start(driver, playback, sample.silence);
-            expect("short track completes", static_cast<int>(finish(driver, done)),
-                static_cast<int>(wavplay::playback::PlaybackResult::completed));
+            expect("short track completes", finish(driver, done), wavplay::playback::PlaybackResult::completed);
             expect("short track final position", playback.position_frames(), sample.frames);
             check_heard(driver, data.payload, sample.frames, sample.silence == 0ms ? 0 : 3 * DacQueueAsio::block,
                 false, source_bits / 8);

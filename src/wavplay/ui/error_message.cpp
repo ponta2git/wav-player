@@ -20,16 +20,10 @@ std::wstring decode_message(std::string_view text)
     if (auto utf16 = core::utf8_to_wide(text)) {
         return std::move(*utf16);
     }
-    const auto bytes = static_cast<int>(text.size());
-    const auto length = MultiByteToWideChar(CP_ACP, 0, text.data(), bytes, nullptr, 0);
-    if (!length) {
-        return L"Cannot decode the application error message.";
+    if (auto acp = core::multibyte_to_wide(CP_ACP, 0, text)) {
+        return std::move(*acp);
     }
-    std::wstring result(static_cast<std::size_t>(length), L'\0');
-    if (!MultiByteToWideChar(CP_ACP, 0, text.data(), bytes, result.data(), length)) {
-        return L"Cannot decode the application error message.";
-    }
-    return result;
+    return L"Cannot decode the application error message.";
 }
 
 std::wstring system_message(const std::system_error& error)

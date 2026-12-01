@@ -3,6 +3,7 @@
 #include "wavplay/asio/driver_queries.h"
 #include "wavplay/asio/driver_session.h"
 #include "wavplay/core/message_wait.h"
+#include "wavplay/core/win32.h"
 #include "wavplay/playback/play_tracks.h"
 #include "wavplay/playback/track_player.h"
 #include "wavplay/playback/segment.h"
@@ -14,7 +15,6 @@
 #include <optional>
 #include <stdexcept>
 #include <stop_token>
-#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -73,18 +73,20 @@ void check_audition_result(wavplay::playback::PlaybackResult result)
     }
 }
 
-wavplay::playback::PlaybackResult play_reported(wavplay::playback::TrackPlayer& playback, wavplay::asio::DriverSession& session)
+template <class Run>
+wavplay::playback::PlaybackResult run_reported(Run&& run)
 {
     wavplay::playback::PlaybackDiagnostics diagnostics{};
-    wavplay::playback::PlaybackResult result;
-    try {
-        result = playback.play(session, &diagnostics);
-    } catch (...) {
-        print_buffer_setups(diagnostics);
-        throw;
-    }
-    print_buffer_setups(diagnostics);
-    return result;
+    struct Report {
+        const wavplay::playback::PlaybackDiagnostics& diagnostics;
+        ~Report() { print_buffer_setups(diagnostics); }
+    } report{diagnostics};
+    return run(&diagnostics);
+}
+
+wavplay::playback::PlaybackResult play_reported(wavplay::playback::TrackPlayer& playback, wavplay::asio::DriverSession& session)
+{
+    return run_reported([&](auto* diagnostics) { return playback.play(session, diagnostics); });
 }
 
 using PlaybackRequest = void (wavplay::playback::TrackPlayer::*)() noexcept;
@@ -94,11 +96,7 @@ wavplay::playback::PlaybackResult play_until_request(wavplay::playback::TrackPla
 {
     // Allocate cancellation resources on the control thread, where failures
     // unwind normally. Nothing in the timer thread may throw and terminate.
-    const std::unique_ptr<void, decltype(&CloseHandle)> cancelled(
-        CreateEventW(nullptr, TRUE, FALSE, nullptr), &CloseHandle);
-    if (!cancelled) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "CreateEventW");
-    }
+    const auto cancelled = wavplay::core::create_event();
     DWORD timer_error{}; // Published by joining the timer before reading it.
     wavplay::playback::PlaybackResult result;
     // The driver stays on its owning STA. Only the request crosses threads.
@@ -125,7 +123,7 @@ wavplay::playback::PlaybackResult play_until_request(wavplay::playback::TrackPla
         // Cancel and join even when EOF, a fault or an exception wins the timer.
     }
     if (timer_error) {
-        throw std::system_error(static_cast<int>(timer_error), std::system_category(), "Playback control timer wait");
+        wavplay::core::throw_win32_error(timer_error, "Playback control timer wait");
     }
     return result;
 }
@@ -149,6 +147,53 @@ void wait_before_restart(wavplay::playback::PlaybackResult expected)
             return;
         }
     }
+}
+
+struct ControlAuditionConfig {
+    const char* invalid_message;
+    const char* before_heading;
+    const char* request_description;
+    const char* restart_plan;
+    wavplay::playback::PlaybackResult expected;
+    PlaybackRequest request;
+    const char* completed_early_message;
+    const char* restart_message;
+    const char* done_message;
+};
+
+template <class OnInterrupted, class OnCompleted>
+void run_control_audition(const wchar_t* clsid_text, const wchar_t* path, std::chrono::milliseconds delay,
+    wavplay::asio::ActivateDriver activate, const ControlAuditionConfig& config,
+    OnInterrupted&& on_interrupted, OnCompleted&& on_completed)
+{
+    const auto clsid = wavplay::asio::parse_driver_clsid(clsid_text);
+    auto input = open_audition_track(path);
+    if (input.info().format.sample_rate != 48000 || delay.count() < 0 || delay > std::chrono::minutes(1)) {
+        throw std::invalid_argument(config.invalid_message);
+    }
+    const auto frame_count = input.info().frame_count;
+    wavplay::playback::TrackPlayer playback(std::move(input));
+    const auto window = make_asio_probe_window();
+    wavplay::asio::DriverSession session(clsid, window.get(), activate);
+    std::puts(config.before_heading);
+    print_capabilities(wavplay::asio::query_capabilities(session.driver()));
+    std::printf("Requesting %s %lld ms after start returns, then %s after one second.\n",
+        config.request_description, static_cast<long long>(delay.count()), config.restart_plan);
+    std::fflush(stdout);
+    const auto result = play_until_request(playback, session, delay, config.request);
+    if (result != config.expected) {
+        check_audition_result(result);
+        throw std::runtime_error(config.completed_early_message);
+    }
+    on_interrupted(playback, frame_count);
+    std::fflush(stdout);
+    wait_before_restart(config.expected);
+    std::puts(config.restart_message);
+    std::fflush(stdout);
+    check_audition_result(play_reported(playback, session));
+    on_completed(playback, frame_count);
+    session.close();
+    std::puts(config.done_message);
 }
 
 } // namespace
@@ -183,16 +228,10 @@ void audition_asio(const wchar_t* clsid_text, const wchar_t* first_path, const w
     if (transition && before.sample_rate != first_rate) {
         throw std::runtime_error("Rate transition audition requires the device to start at the first WAV's rate");
     }
-    wavplay::playback::PlaybackDiagnostics diagnostics{};
-    wavplay::playback::PlaybackResult result;
-    try {
-        result = second ? wavplay::playback::play_tracks(session, std::move(first), std::move(*second), &diagnostics)
-                        : wavplay::playback::play_tracks(session, std::move(first), {}, &diagnostics);
-    } catch (...) {
-        print_buffer_setups(diagnostics);
-        throw;
-    }
-    print_buffer_setups(diagnostics);
+    const auto result = run_reported([&](auto* diagnostics) {
+        return second ? wavplay::playback::play_tracks(session, std::move(first), std::move(*second), diagnostics)
+                      : wavplay::playback::play_tracks(session, std::move(first), {}, diagnostics);
+    });
     check_audition_result(result);
     const auto after = wavplay::asio::query_capabilities(session.driver());
     std::puts("After playback, before device release:");
@@ -207,78 +246,56 @@ void audition_asio(const wchar_t* clsid_text, const wchar_t* first_path, const w
 void audition_asio_pause(const wchar_t* clsid_text, const wchar_t* path, std::chrono::milliseconds pause_after,
     wavplay::asio::ActivateDriver activate)
 {
-    const auto clsid = wavplay::asio::parse_driver_clsid(clsid_text);
-    auto input = open_audition_track(path);
-    if (input.info().format.sample_rate != 48000 || pause_after.count() < 0 || pause_after > std::chrono::minutes(1)) {
-        throw std::invalid_argument("Pause audition requires a 48 kHz WAV and a delay between 0 and 60000 ms");
-    }
-    const auto frame_count = input.info().frame_count;
-    wavplay::playback::TrackPlayer playback(std::move(input));
-    const auto window = make_asio_probe_window();
-    wavplay::asio::DriverSession session(clsid, window.get(), activate);
-    std::puts("Before pause audition:");
-    print_capabilities(wavplay::asio::query_capabilities(session.driver()));
-    std::printf("Requesting pause %lld ms after start returns, then resuming after one second.\n",
-        static_cast<long long>(pause_after.count()));
-    std::fflush(stdout);
-    const auto result = play_until_request(playback, session, pause_after, &wavplay::playback::TrackPlayer::request_pause);
-    if (result != wavplay::playback::PlaybackResult::paused) {
-        check_audition_result(result);
-        throw std::runtime_error("Track completed before the pause request; choose an earlier delay");
-    }
-    std::printf("Paused after stop/dispose at frame %llu of %llu (%.3f seconds).\n",
-        static_cast<unsigned long long>(playback.position_frames()),
-        static_cast<unsigned long long>(frame_count), playback.position_frames() / 48000.0);
-    std::fflush(stdout);
-    wait_before_restart(wavplay::playback::PlaybackResult::paused);
-    std::puts("Resuming the retained WAV...");
-    std::fflush(stdout);
-    check_audition_result(play_reported(playback, session));
-    std::printf("Completed at frame %llu.\n", static_cast<unsigned long long>(playback.position_frames()));
-    session.close();
-    std::puts("Pause audition completed and device released.");
+    run_control_audition(clsid_text, path, pause_after, activate,
+        {
+            "Pause audition requires a 48 kHz WAV and a delay between 0 and 60000 ms",
+            "Before pause audition:",
+            "pause",
+            "resuming",
+            wavplay::playback::PlaybackResult::paused,
+            &wavplay::playback::TrackPlayer::request_pause,
+            "Track completed before the pause request; choose an earlier delay",
+            "Resuming the retained WAV...",
+            "Pause audition completed and device released.",
+        },
+        [](wavplay::playback::TrackPlayer& playback, std::uint64_t frame_count) {
+            std::printf("Paused after stop/dispose at frame %llu of %llu (%.3f seconds).\n",
+                static_cast<unsigned long long>(playback.position_frames()),
+                static_cast<unsigned long long>(frame_count), playback.position_frames() / 48000.0);
+        },
+        [](wavplay::playback::TrackPlayer& playback, std::uint64_t) {
+            std::printf("Completed at frame %llu.\n", static_cast<unsigned long long>(playback.position_frames()));
+        });
 }
 
 void audition_asio_stop(const wchar_t* clsid_text, const wchar_t* path, std::chrono::milliseconds stop_after,
     bool paused_first, wavplay::asio::ActivateDriver activate)
 {
-    const auto clsid = wavplay::asio::parse_driver_clsid(clsid_text);
-    auto input = open_audition_track(path);
-    if (input.info().format.sample_rate != 48000 || stop_after.count() < 0 || stop_after > std::chrono::minutes(1)) {
-        throw std::invalid_argument("Stop audition requires a 48 kHz WAV and a delay between 0 and 60000 ms");
-    }
-    const auto frame_count = input.info().frame_count;
-    wavplay::playback::TrackPlayer playback(std::move(input));
-    const auto window = make_asio_probe_window();
-    wavplay::asio::DriverSession session(clsid, window.get(), activate);
-    std::puts("Before Stop audition:");
-    print_capabilities(wavplay::asio::query_capabilities(session.driver()));
-    std::printf("Requesting %s %lld ms after start returns, then playing from frame 0 after one second.\n",
-        paused_first ? "Pause followed by Stop" : "Stop", static_cast<long long>(stop_after.count()));
-    std::fflush(stdout);
-    const auto expected = paused_first ? wavplay::playback::PlaybackResult::paused : wavplay::playback::PlaybackResult::stopped;
-    const auto result = play_until_request(playback, session, stop_after,
-        paused_first ? &wavplay::playback::TrackPlayer::request_pause : &wavplay::playback::TrackPlayer::request_stop);
-    if (result != expected) {
-        check_audition_result(result);
-        throw std::runtime_error("Track completed before the Stop audition request; choose an earlier delay");
-    }
-    if (paused_first) {
-        std::printf("Paused after stop/dispose at frame %llu of %llu. Applying Stop.\n",
-            static_cast<unsigned long long>(playback.position_frames()), static_cast<unsigned long long>(frame_count));
-        playback.stop();
-    }
-    if (playback.position_frames() != 0) {
-        throw std::runtime_error("Stop did not reset playback to frame 0");
-    }
-    std::puts("Stopped at frame 0; buffers released, selected device and WAV retained.");
-    std::fflush(stdout);
-    wait_before_restart(expected);
-    std::puts("Restarting the retained WAV from frame 0...");
-    std::fflush(stdout);
-    check_audition_result(play_reported(playback, session));
-    std::printf("Completed at frame %llu of %llu.\n", static_cast<unsigned long long>(playback.position_frames()),
-        static_cast<unsigned long long>(frame_count));
-    session.close();
-    std::puts("Stop audition completed and device released.");
+    run_control_audition(clsid_text, path, stop_after, activate,
+        {
+            "Stop audition requires a 48 kHz WAV and a delay between 0 and 60000 ms",
+            "Before Stop audition:",
+            paused_first ? "Pause followed by Stop" : "Stop",
+            "playing from frame 0",
+            paused_first ? wavplay::playback::PlaybackResult::paused : wavplay::playback::PlaybackResult::stopped,
+            paused_first ? &wavplay::playback::TrackPlayer::request_pause : &wavplay::playback::TrackPlayer::request_stop,
+            "Track completed before the Stop audition request; choose an earlier delay",
+            "Restarting the retained WAV from frame 0...",
+            "Stop audition completed and device released.",
+        },
+        [paused_first](wavplay::playback::TrackPlayer& playback, std::uint64_t frame_count) {
+            if (paused_first) {
+                std::printf("Paused after stop/dispose at frame %llu of %llu. Applying Stop.\n",
+                    static_cast<unsigned long long>(playback.position_frames()), static_cast<unsigned long long>(frame_count));
+                playback.stop();
+            }
+            if (playback.position_frames() != 0) {
+                throw std::runtime_error("Stop did not reset playback to frame 0");
+            }
+            std::puts("Stopped at frame 0; buffers released, selected device and WAV retained.");
+        },
+        [](wavplay::playback::TrackPlayer& playback, std::uint64_t frame_count) {
+            std::printf("Completed at frame %llu of %llu.\n", static_cast<unsigned long long>(playback.position_frames()),
+                static_cast<unsigned long long>(frame_count));
+        });
 }

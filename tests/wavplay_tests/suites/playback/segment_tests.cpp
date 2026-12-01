@@ -43,7 +43,7 @@ void play_and_check(MockAsio& driver, const wchar_t* path, const Bytes& pcm, lon
 {
     const auto creates = driver.creates, starts = driver.starts, stops = driver.stops;
     const auto result = run_to_tick(driver, start_track(driver, path, next), safe_tick);
-    expect("playback result", static_cast<int>(result), static_cast<int>(expected));
+    expect("playback result", result, expected);
     expect("stop frame on the mock device clock", driver.stopped_at, safe_tick);
     expect("createBuffers calls", driver.creates, creates + 1);
     expect("start calls", driver.starts, starts + 1);
@@ -51,10 +51,63 @@ void play_and_check(MockAsio& driver, const wchar_t* path, const Bytes& pcm, lon
     expect("dispose calls", driver.disposals, driver.creates);
     expect("rate changes within a single-rate run", driver.set_rates.size(), 0);
     expect("unsupported buffer-size change", driver.size_change_supported, 0);
-    expect("other half untouched", static_cast<int>(driver.peer_untouched), 1);
-    expect("first A silent before start", static_cast<int>(driver.first_a_silent), 1);
-    expect("silence during stop", static_cast<int>(driver.silent_on_stop), 1);
+    expect_true("other half untouched", driver.peer_untouched);
+    expect_true("first A silent before start", driver.first_a_silent);
+    expect_true("silence during stop", driver.silent_on_stop);
     check_submitted_pcm(driver.submitted, driver.buffer_size.preferred, pcm, safe_tick, sample_bytes);
+}
+
+void expect_rejected_with(MockAsio& driver, const wchar_t* path, std::string_view expected, std::string_view label)
+{
+    const auto actual = expect_rejected(driver, path);
+    if (actual != expected) {
+        fail(std::string(label) + ": expected \"" + std::string(expected) + "\", got \"" + actual + "\"");
+    }
+}
+
+void expect_error_chain(std::span<const std::string_view> messages, auto&& operation)
+{
+    std::exception_ptr current;
+    try {
+        operation();
+        fail("expected failure: " + std::string(messages.front()));
+    } catch (...) {
+        current = std::current_exception();
+    }
+    for (std::size_t depth = 0; depth < messages.size(); ++depth) {
+        try {
+            std::rethrow_exception(current);
+        } catch (const std::runtime_error& error) {
+            expect_true("exception level " + std::to_string(depth) + ": " + error.what(),
+                std::string_view(error.what()) == messages[depth]);
+            try {
+                std::rethrow_if_nested(error);
+                if (depth + 1 < messages.size()) {
+                    fail("missing nested cause: " + std::string(messages[depth + 1]));
+                }
+                return; // Leaf has no empty nested_exception.
+            } catch (...) {
+                if (depth + 1 == messages.size()) {
+                    fail("unexpected extra nested exception");
+                }
+                current = std::current_exception();
+            }
+        }
+    }
+}
+
+wavplay::playback::PlaybackResult expect_watchdog_stop(MockAsio& driver,
+    TestThread<wavplay::playback::PlaybackResult>& done, std::chrono::milliseconds timeout, const char* timeout_message)
+{
+    if (done.wait_for(timeout) != std::future_status::ready) {
+        driver.message_notification(kAsioResetRequest, 0, nullptr, nullptr);
+        if (done.wait_for(hang_budget(5s)) != std::future_status::ready) {
+            abandon_hung("Stalled ASIO playback ignored watchdog and cleanup reset");
+        }
+        (void)done.get();
+        fail(timeout_message);
+    }
+    return done.get();
 }
 
 void test_track(unsigned frames, long latency, long safe_tick)
@@ -157,7 +210,7 @@ void test_owned_tracks()
         }
     };
     const auto result = play_in_session(driver, wavplay::media::WavReader(first_path), wavplay::media::WavReader(second_path));
-    expect("play from validated handles", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+    expect("play from validated handles", result, wavplay::playback::PlaybackResult::completed);
     check_submitted_pcm(driver.submitted, driver.width, pcm, 6);
 }
 
@@ -221,8 +274,7 @@ void test_extensible_next_scan()
                     const auto total_frames = first_frames + (invalid ? 0 : next_frames);
                     const auto safe_tick = static_cast<long>((total_frames + width - 1) / width * width);
                     const auto result = run_to_tick(driver, start_track(driver, path, next), safe_tick);
-                    expect("Extensible next-track outcome", static_cast<int>(result),
-                        static_cast<int>(invalid ? next_track_rejected : completed));
+                    expect("Extensible next-track outcome", result, invalid ? next_track_rejected : completed);
                     expect("Extensible next track creates once", driver.creates, 1);
                     expect("Extensible next track starts once", driver.starts, 1);
                     expect("Extensible next track stops once", driver.stops, 1);
@@ -255,7 +307,7 @@ void test_extensible_next_scan()
                             }
                         }
                     }
-                    expect("Extensible next stop is silent", static_cast<int>(driver.silent_on_stop), 1);
+                    expect_true("Extensible next stop is silent", driver.silent_on_stop);
                     expect("Extensible next handle released", probe_file_access(next, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
                 }
             }
@@ -270,7 +322,7 @@ void check_rejected_buffers(MockAsio& driver, const wchar_t* path)
     expect("buffers created before rejection", driver.creates, before + 1);
     expect("start after invalid buffer setup", driver.starts, 0);
     expect("disposals after invalid buffer setup", driver.disposals, driver.creates);
-    expect("buffers untouched at rejection", static_cast<int>(driver.untouched_on_dispose), 1);
+    expect_true("buffers untouched at rejection", driver.untouched_on_dispose);
 }
 
 void test_session_lifetime()
@@ -283,7 +335,7 @@ void test_session_lifetime()
     auto done = start_track(driver, path);
     if (!driver.rate_notification) {
         done.get(); // Surface a setup exception.
-        throw std::runtime_error("missing ASIO rate notification");
+        fail("missing ASIO rate notification");
     }
     std::promise<void> first;
     std::jthread notifications([&first, notify = driver.rate_notification](std::stop_token stop) {
@@ -303,8 +355,7 @@ void test_session_lifetime()
     notifications.request_stop();
     notifications.join();
     expect("second session touched the driver", contender.size_queries, 0);
-    expect("completion with concurrent notifications", static_cast<int>(result),
-        static_cast<int>(wavplay::playback::PlaybackResult::completed));
+    expect("completion with concurrent notifications", result, wavplay::playback::PlaybackResult::completed);
     expect("disposals with concurrent notifications", driver.disposals, 1);
 }
 
@@ -326,8 +377,7 @@ void test_preferred_buffer_size()
         MockAsio driver;
         driver.buffer_size = size;
         driver.ticks_after_start = {1};
-        const auto result = play_in_session(driver, path);
-        expect("valid preferred buffer size", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+        expect("valid preferred buffer size", play_in_session(driver, path), wavplay::playback::PlaybackResult::completed);
         expect("negotiated block width", driver.runs.at(0).width, size.preferred);
     }
 }
@@ -374,7 +424,7 @@ void test_prepare_and_retry()
     expect("failed starts", driver.starts, 1);
     expect("buffers disposed after failed start", driver.disposals, driver.creates);
     expect("stop after partial start", driver.stops, 1);
-    expect("silence while stopping partial start", static_cast<int>(driver.silent_on_stop), 1);
+    expect_true("silence while stopping partial start", driver.silent_on_stop);
     driver.fail_start = false;
     play_and_check(driver, path, samples(5), 6);
     // One block of audio remains unread when the driver reports the fault.
@@ -385,52 +435,27 @@ void test_prepare_and_retry()
     MockAsio stop_failure;
     stop_failure.fail_start = stop_failure.fail_stop = true;
     // The outer code is stop's; the earlier start failure remains its cause.
-    if (expect_rejected(stop_failure, path) != "ASIO stop failed after start error: ASE_NotPresent (-1000)") {
-        throw std::runtime_error("An ASIO start failure masked the stop failure");
-    }
+    expect_rejected_with(stop_failure, path, "ASIO stop failed after start error: ASE_NotPresent (-1000)",
+        "start failure masked stop failure");
     expect("disposed after both start and stop failed", stop_failure.disposals, 1);
-
-    MockAsio broken;
-    broken.fail_start = broken.fail_stop = broken.fail_dispose = true;
-    const auto error = expect_rejected(broken, path);
-    if (error.find("disposeBuffers") == std::string::npos) {
-        throw std::runtime_error("expected disposal error after failed start, got " + error);
-    }
-    expect("failed disposal attempts", broken.disposals, 1);
-    expect("callbacks during failed start and disposal", broken.submitted.size(), 3);
-    expect("retiring buffers untouched by a late driver thread", static_cast<int>(broken.late_switch_untouched), 1);
-    expect("silence during implicit stop", static_cast<int>(MockAsio::silent(broken.submitted.back())), 1);
-    expect("detached callback left output untouched", static_cast<int>(broken.detached_callbacks_preserve_output()), 1);
 
     // The disposal failure is reported with the failure it interrupted, the stop
     // failure after the start error, kept with its type as the nested cause.
-    MockAsio nested;
-    nested.fail_start = nested.fail_stop = nested.fail_dispose = true;
-    try {
-        MockSession session(nested);
+    MockAsio broken;
+    broken.fail_start = broken.fail_stop = broken.fail_dispose = true;
+    const std::array<std::string_view, 3> chain{
+        "ASIO disposeBuffers failed during cleanup: ASE_HWMalfunction (-999)",
+        "ASIO stop failed after start error: ASE_NotPresent (-1000)",
+        "ASIO start failed: ASE_HWMalfunction (-999)"};
+    expect_error_chain(chain, [&] {
+        MockSession session(broken);
         (void)wavplay::playback::play_tracks(session, path);
-        fail("expected the failed start, stop and disposal to be rejected");
-    } catch (const std::runtime_error& error) {
-        expect_true(std::string("the cleanup failure is the outer error: ") + error.what(),
-            std::string_view(error.what()) == "ASIO disposeBuffers failed during cleanup: ASE_HWMalfunction (-999)");
-        try {
-            std::rethrow_if_nested(error);
-            fail("the cleanup failure replaced the original failure instead of nesting it");
-        } catch (const std::runtime_error& cause) {
-            expect_true(std::string("the nested cause is the stop failure: ") + cause.what(),
-                std::string_view(cause.what()) == "ASIO stop failed after start error: ASE_NotPresent (-1000)");
-            try {
-                std::rethrow_if_nested(cause);
-                fail("the failed stop lost the original start error");
-            } catch (const std::runtime_error& start) {
-                expect_true(std::string("the root cause is the start failure: ") + start.what(),
-                    std::string_view(start.what()) == "ASIO start failed: ASE_HWMalfunction (-999)");
-                // A leaf must not carry an empty nested_exception: following it
-                // with rethrow_if_nested would otherwise terminate the process.
-                std::rethrow_if_nested(start);
-            }
-        }
-    }
+    });
+    expect("failed disposal attempts", broken.disposals, 1);
+    expect("callbacks during failed start and disposal", broken.submitted.size(), 3);
+    expect_true("retiring buffers untouched by a late driver thread", broken.late_switch_untouched);
+    expect_true("silence during implicit stop", MockAsio::silent(broken.submitted.back()));
+    expect_true("detached callback left output untouched", broken.detached_callbacks_preserve_output());
 }
 
 void test_preroll(unsigned frames, unsigned preroll, long latency, long stop_frame)
@@ -451,18 +476,17 @@ void test_preroll(unsigned frames, unsigned preroll, long latency, long stop_fra
     early.fault_at = stop_frame - early.width;
     early.ticks_after_start = {static_cast<unsigned>(early.fault_at / early.width)};
     const auto interrupted = play_in_session(early, path);
-    expect("still draining before the safe preroll boundary", static_cast<int>(early.state_before_fault.value()),
-        static_cast<int>(wavplay::playback::PlaybackResult::playing));
-    expect("not drained one physical switch early", static_cast<int>(interrupted), static_cast<int>(wavplay::playback::PlaybackResult::underrun));
+    expect("still draining before the safe preroll boundary", early.state_before_fault.value(),
+        wavplay::playback::PlaybackResult::playing);
+    expect("not drained one physical switch early", interrupted, wavplay::playback::PlaybackResult::underrun);
 
     PrerollDriver driver;
     driver.preroll_switches = preroll;
     driver.latency = latency;
     driver.ticks_after_start = {static_cast<unsigned>(stop_frame / driver.width)};
-    const auto result = play_in_session(driver, path);
-    expect("preroll completion", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+    expect("preroll completion", play_in_session(driver, path), wavplay::playback::PlaybackResult::completed);
     expect("physical frames elapsed before stopping", driver.stopped_at, stop_frame);
-    expect("first A initialized before preroll", static_cast<int>(driver.first_a_silent), 1);
+    expect_true("first A initialized before preroll", driver.first_a_silent);
     // check_submitted_pcm counts every submitted block, including the extra pre-roll halves.
     const long extra_frames = (static_cast<long>(driver.preroll_switches) - 1) * driver.width;
     check_submitted_pcm(driver.submitted, driver.width, pcm, extra_frames + stop_frame);
@@ -495,14 +519,13 @@ void test_driver_queue_play_out()
         if (done.wait_for(hang_budget(5s)) != std::future_status::ready) {
             abandon_hung("Playback did not stop after the driver-queue allowance");
         }
-        const auto result = done.get();
-        expect("result after the allowance", static_cast<int>(result),
-            static_cast<int>(overload ? wavplay::playback::PlaybackResult::underrun : wavplay::playback::PlaybackResult::completed));
+        expect("result after the allowance", done.get(),
+            overload ? wavplay::playback::PlaybackResult::underrun : wavplay::playback::PlaybackResult::completed);
         expect("stopped at the counted drain frame", driver.stopped_at, width);
-        expect("silence during stop", static_cast<int>(driver.silent_on_stop), 1);
+        expect_true("silence during stop", driver.silent_on_stop);
         check_submitted_pcm(driver.submitted, width, pcm, width);
         if (!overload) {
-            expect("two full block periods before stop", static_cast<int>(stopped - drained >= 100ms), 1);
+            expect_true("two full block periods before stop", stopped - drained >= 100ms);
         }
     }
 }
@@ -541,9 +564,8 @@ void test_callback_contract()
             }
         };
         broken.ticks_after_start = {0};
-        const auto result = play_in_session(broken, path);
-        expect("invalid switch stops playback", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::driver_error));
-        expect("no stale samples on following callback", static_cast<int>(MockAsio::silent(broken.submitted.back())), 1);
+        expect("invalid switch stops playback", play_in_session(broken, path), wavplay::playback::PlaybackResult::driver_error);
+        expect_true("no stale samples on following callback", MockAsio::silent(broken.submitted.back()));
         expect("invalid switch released buffers", broken.disposals, 1);
     }
 }
@@ -583,28 +605,15 @@ void test_buffer_allocation_failure()
             FailingDriver driver;
             driver.return_partial = partial;
             driver.cleanup = cleanup;
-            const auto expected = partial && cleanup == ASE_HWMalfunction ?
-                "ASIO disposeBuffers failed after createBuffers error: ASE_HWMalfunction (-999)" :
-                "ASIO createBuffers failed: ASE_NoMemory (-994)";
-            try {
+            const std::array<std::string_view, 2> nested_chain{
+                "ASIO disposeBuffers failed after createBuffers error: ASE_HWMalfunction (-999)",
+                "ASIO createBuffers failed: ASE_NoMemory (-994)"};
+            const std::span<const std::string_view> expected = partial && cleanup == ASE_HWMalfunction
+                ? std::span(nested_chain) : std::span(nested_chain).last(1);
+            expect_error_chain(expected, [&] {
                 MockSession session(driver);
                 (void)wavplay::playback::play_tracks(session, path);
-                fail("expected allocation failure");
-            } catch (const std::runtime_error& error) {
-                expect_true(std::string("allocation failure: ") + error.what(), std::string_view(error.what()) == expected);
-                if (partial && cleanup == ASE_HWMalfunction) {
-                    try {
-                        std::rethrow_if_nested(error);
-                        fail("failed disposal lost the original allocation error");
-                    } catch (const std::runtime_error& cause) {
-                        expect_true(std::string("allocation remains the root cause: ") + cause.what(),
-                            std::string_view(cause.what()) == "ASIO createBuffers failed: ASE_NoMemory (-994)");
-                        std::rethrow_if_nested(cause);
-                    }
-                } else {
-                    std::rethrow_if_nested(error); // No empty nested cause on the original failure.
-                }
-            }
+            });
             expect("partial buffer untouched", driver.witness, 0x953a);
             expect("partial buffer cleanup calls", driver.cleanup_calls, partial ? 1 : 0);
             expect("no start after failed creation", driver.starts, 0);
@@ -633,14 +642,12 @@ void test_latency_failure()
         LatencyDriver driver;
         driver.latency = -1;
         driver.reply = reply;
-        const auto error = expect_rejected(driver, path);
-        const auto expected = reply == ASE_OK ? "Invalid ASIO output latency" : "ASIO getLatencies failed: ASE_HWMalfunction (-999)";
-        if (error != expected) {
-            throw std::runtime_error("unexpected latency failure: " + error);
-        }
+        expect_rejected_with(driver, path,
+            reply == ASE_OK ? "Invalid ASIO output latency" : "ASIO getLatencies failed: ASE_HWMalfunction (-999)",
+            "unexpected latency failure");
         expect("invalid latency prevented start", driver.starts, 0);
         expect("invalid latency released buffers", driver.disposals, 1);
-        expect("no output written with unknown latency", static_cast<int>(driver.untouched_on_dispose), 1);
+        expect_true("no output written with unknown latency", driver.untouched_on_dispose);
         driver.latency = 3;
         driver.reply = ASE_OK;
         play_and_check(driver, path, pcm, 6);
@@ -650,10 +657,7 @@ void test_latency_failure()
     for (const long latency : {2L * 48000 + 1, 0x7fffffffL}) {
         MockAsio driver;
         driver.latency = latency;
-        const auto error = expect_rejected(driver, path);
-        if (error != "Implausible ASIO output latency") {
-            throw std::runtime_error("unexpected latency failure: " + error);
-        }
+        expect_rejected_with(driver, path, "Implausible ASIO output latency", "unexpected latency failure");
         expect("implausible latency prevented start", driver.starts, 0);
         expect("implausible latency released buffers", driver.disposals, 1);
     }
@@ -661,10 +665,7 @@ void test_latency_failure()
     MockAsio longest;
     longest.latency = 2 * 48000;
     longest.fail_start = true;
-    const auto accepted = expect_rejected(longest, path);
-    if (accepted != "ASIO start failed: ASE_HWMalfunction (-999)") {
-        throw std::runtime_error("two seconds of latency should reach start: " + accepted);
-    }
+    expect_rejected_with(longest, path, "ASIO start failed: ASE_HWMalfunction (-999)", "two seconds of latency should reach start");
     expect("two seconds of latency starts", longest.starts, 1);
 }
 
@@ -691,8 +692,8 @@ void test_playback_resource_lifetime()
             if (faults) {
                 (void)expect_rejected(driver, path);
             } else {
-                expect("resource-lifetime playback completed", static_cast<int>(play_in_session(driver, path)),
-                    static_cast<int>(wavplay::playback::PlaybackResult::completed));
+                expect("resource-lifetime playback completed", play_in_session(driver, path),
+                    wavplay::playback::PlaybackResult::completed);
             }
             expect("resource-lifetime buffers disposed once", driver.disposals, 1);
         };
@@ -845,25 +846,17 @@ void test_missing_switches(bool wake_repeatedly)
                 }
             });
         }
-        const auto finished = done.wait_for(5s);
+        const auto result = expect_watchdog_stop(driver, done, 5s,
+            wake_repeatedly ? "Unrelated wakes postponed the ASIO switch watchdog"
+                            : "No control-thread stop after ASIO switches disappeared");
         unrelated_wakes.request_stop();
         if (unrelated_wakes.joinable()) {
             unrelated_wakes.join();
         }
-        if (finished != std::future_status::ready) {
-            driver.message_notification(kAsioResetRequest, 0, nullptr, nullptr);
-            if (done.wait_for(hang_budget(5s)) != std::future_status::ready) {
-                abandon_hung("Stalled ASIO playback ignored watchdog and cleanup reset");
-            }
-            (void)done.get();
-            throw std::runtime_error(wake_repeatedly ? "Unrelated wakes postponed the ASIO switch watchdog" :
-                "No control-thread stop after ASIO switches disappeared");
-        }
-        expect("missing switches stop the run", static_cast<int>(done.get()),
-            static_cast<int>(wavplay::playback::PlaybackResult::driver_error));
+        expect("missing switches stop the run", result, wavplay::playback::PlaybackResult::driver_error);
         expect("stalled driver stopped", driver.stops, 1);
         expect("stalled driver buffers released", driver.disposals, 1);
-        expect("silence on final stop callback", static_cast<int>(driver.silent_on_stop), 1);
+        expect_true("silence on final stop callback", driver.silent_on_stop);
         expect("stalled first track prevents a rate change", driver.set_rates.size(), 0);
     }
 }
@@ -927,6 +920,19 @@ struct RoutedRenderer {
 
     [[nodiscard]] bool silent(std::size_t half) const { return holds(half, 0); }
 
+    // Declared after the renderer it routes to, so the route ends before the renderer does.
+    struct Attached {
+        explicit Attached(wavplay::playback::SegmentRenderer& target) noexcept
+        {
+            wavplay::playback::callback_routing::attach(target);
+        }
+        ~Attached() { (void)wavplay::playback::callback_routing::detach(); }
+        Attached(const Attached&) = delete;
+        Attached& operator=(const Attached&) = delete;
+    };
+
+    [[nodiscard]] Attached attach() const noexcept { return Attached(*renderer); }
+
     wavplay::stream::PrefetchRing ring;
     const wavplay::playback::PlaybackSignal::Token token;
     std::atomic<bool> pause{}, stop{};
@@ -934,11 +940,6 @@ struct RoutedRenderer {
     std::vector<std::uint16_t> storage;
     std::array<std::array<std::span<std::uint16_t>, 2>, 2> output{}; // Channel, half: views of storage.
     const wavplay::core::ResidentObject<wavplay::playback::SegmentRenderer> renderer;
-};
-
-// Declared after the renderer it routes to, so the route ends before the renderer does.
-struct DetachOnExit {
-    ~DetachOnExit() { (void)wavplay::playback::callback_routing::detach(); }
 };
 
 // The watchdog's evidence. Every switch routed to the attached renderer counts,
@@ -962,11 +963,10 @@ void test_switch_count()
     const auto* path = file.write(wave({pcm16(2, 48000), {"data", samples(16)}}));
     RoutedRenderer routed(path);
     const auto& renderer = routed.renderer;
-    expect("prefilled B", static_cast<int>(renderer->prefill()), static_cast<int>(wavplay::stream::BlockStatus::ready));
+    expect("prefilled B", renderer->prefill(), wavplay::stream::BlockStatus::ready);
     expect("prefill is not a switch", renderer->switches(), 0);
 
-    const DetachOnExit detach_on_exit;
-    playback::callback_routing::attach(*renderer);
+    const auto attached = routed.attach();
     for (const long half : {0L, 1L, 0L}) {
         callbacks->bufferSwitch(half, ASIOFalse);
     }
@@ -1031,16 +1031,9 @@ void test_watchdog_compares_counts()
     const auto* path = file.write(wave({pcm16(2, 48000), {"data", samples(1000)}}));
     PacedDriver driver;
     auto done = start_track(driver, path);
-    if (done.wait_for(hang_budget(8s)) != std::future_status::ready) {
-        driver.message_notification(kAsioResetRequest, 0, nullptr, nullptr);
-        if (done.wait_for(hang_budget(5s)) != std::future_status::ready) {
-            abandon_hung("Stalled ASIO playback ignored watchdog and cleanup reset");
-        }
-        (void)done.get();
-        throw std::runtime_error("Switches before an earlier watchdog deadline renewed a later one");
-    }
-    expect("a stall after paced switches stops the run", static_cast<int>(done.get()),
-        static_cast<int>(wavplay::playback::PlaybackResult::driver_error));
+    const auto result = expect_watchdog_stop(driver, done, hang_budget(8s),
+        "Switches before an earlier watchdog deadline renewed a later one");
+    expect("a stall after paced switches stops the run", result, wavplay::playback::PlaybackResult::driver_error);
     expect("every paced switch arrived while playing (B, pre-roll, paced)", driver.submitted.size(),
         2 + paced_switches);
     expect("stalled driver stopped", driver.stops, 1);
@@ -1059,9 +1052,8 @@ void test_sequence_fault_after_stop()
     const auto* path = file.write(wave({pcm16(2, 48000), {"data", samples(16)}}));
     {
         RoutedRenderer routed(path);
-        const DetachOnExit detach_on_exit;
         expect("prefilled B", routed.renderer->prefill(), wavplay::stream::BlockStatus::ready);
-        playback::callback_routing::attach(*routed.renderer);
+        const auto attached = routed.attach();
         routed.poison(0);
         callbacks->bufferSwitch(0, ASIOFalse);
         expect("the first switch keeps the phase playing", playback::notifications().result(), playing);
@@ -1075,10 +1067,9 @@ void test_sequence_fault_after_stop()
     }
     {
         RoutedRenderer routed(path);
-        const DetachOnExit detach_on_exit;
         routed.stop = true;
         expect("prefilled B before the Stop", routed.renderer->prefill(), wavplay::stream::BlockStatus::ready);
-        playback::callback_routing::attach(*routed.renderer);
+        const auto attached = routed.attach();
         routed.poison(0);
         callbacks->bufferSwitch(0, ASIOFalse);
         expect("the Stop request ends the phase", playback::notifications().result(), stopped);
@@ -1123,11 +1114,8 @@ LONG CALLBACK run_during_copy(EXCEPTION_POINTERS* exception)
 // page is freed and the handler is removed before its context ends.
 class GuardedHalf {
 public:
-    explicit GuardedHalf(RoutedRenderer& routed)
+    explicit GuardedHalf(RoutedRenderer& routed) : bytes_(wavplay::core::page_size())
     {
-        SYSTEM_INFO system{};
-        GetSystemInfo(&system);
-        bytes_ = system.dwPageSize;
         page_ = VirtualAlloc(nullptr, bytes_, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         if (!page_) {
             throw std::runtime_error("Could not allocate the guarded half");
@@ -1180,8 +1168,7 @@ void test_phase_ends_during_copy()
     guarded.arm([](void*) {
         (void)wavplay::playback::callback_routing::callbacks()->asioMessage(kAsioResetRequest, 0, nullptr, nullptr);
     });
-    const DetachOnExit detach_on_exit;
-    playback::callback_routing::attach(*routed.renderer);
+    const auto attached = routed.attach();
     playback::callback_routing::callbacks()->bufferSwitch(0, ASIOFalse);
     expect("the block copy met the guard once", guarded_copy.faults, 1);
     expect("the reset recorded during the copy ended the phase", playback::notifications().result(),
@@ -1213,8 +1200,7 @@ void test_overlapping_switches()
         guarded.arm([](void* half) {
             wavplay::playback::callback_routing::callbacks()->bufferSwitch(*static_cast<const long*>(half), ASIOFalse);
         }, &overlapping);
-        const DetachOnExit detach_on_exit;
-        playback::callback_routing::attach(*routed.renderer);
+        const auto attached = routed.attach();
         playback::callback_routing::callbacks()->bufferSwitch(0, ASIOFalse);
         expect("the block copy met the guard once", guarded_copy.faults, 1);
         expect("a switch overlapping a copy is an underrun", playback::notifications().result(),
@@ -1253,8 +1239,7 @@ void test_detach_waits_for_copy()
     expect("prefilled B", routed.renderer->prefill(), wavplay::stream::BlockStatus::ready);
     routed.poison(0);
     guarded.arm([](void* gate) { static_cast<CallGate*>(gate)->block(); }, &copy_gate);
-    const DetachOnExit detach_on_exit;
-    playback::callback_routing::attach(*routed.renderer);
+    const auto attached = routed.attach();
     std::optional<TestThread<bool>> detacher;
     std::optional<TestThread<void>> driver;
     const ReleaseGate release_copy{copy_gate}; // Opens the gate before either thread is joined.
@@ -1307,9 +1292,8 @@ void test_control_event_only_on_stop_reasons()
     }
     {
         RoutedRenderer routed(path);
-        const DetachOnExit detach_on_exit;
         expect("prefilled B", routed.renderer->prefill(), wavplay::stream::BlockStatus::ready);
-        playback::callback_routing::attach(*routed.renderer);
+        const auto attached = routed.attach();
         (void)WaitForSingleObject(changed, 0); // Whatever earlier phases left.
         for (const long half : {0L, 1L, 0L, 1L}) {
             callbacks->bufferSwitch(half, ASIOFalse);
@@ -1336,10 +1320,9 @@ void test_control_event_only_on_stop_reasons()
     }
     {
         RoutedRenderer stopping(path);
-        const DetachOnExit detach_on_exit;
         stopping.stop = true;
         expect("prefilled B before the Stop", stopping.renderer->prefill(), wavplay::stream::BlockStatus::ready);
-        playback::callback_routing::attach(*stopping.renderer);
+        const auto attached = stopping.attach();
         (void)WaitForSingleObject(changed, 0);
         callbacks->bufferSwitch(0, ASIOFalse);
         expect("the Stop request ended the phase", playback::notifications().result(), stopped);
@@ -1350,10 +1333,9 @@ void test_control_event_only_on_stop_reasons()
     {
         // A Pause before any PCM was submitted ends the phase at once.
         RoutedRenderer pausing(path, {.start_silence = 1ms});
-        const DetachOnExit detach_on_exit;
         pausing.pause = true;
         expect("prefilled silent B", pausing.renderer->prefill(), wavplay::stream::BlockStatus::ready);
-        playback::callback_routing::attach(*pausing.renderer);
+        const auto attached = pausing.attach();
         (void)WaitForSingleObject(changed, 0);
         callbacks->bufferSwitch(0, ASIOFalse);
         expect("the Pause in start silence ended the phase", playback::notifications().result(), paused);
@@ -1365,9 +1347,8 @@ void test_control_event_only_on_stop_reasons()
         // The single frame is in prefilled B: three switches count down the
         // reported three blocks of latency, and the fourth completes the drain.
         RoutedRenderer draining(one_frame, {.latency_blocks = 3});
-        const DetachOnExit detach_on_exit;
         expect("the final block in prefilled B", draining.renderer->prefill(), wavplay::stream::BlockStatus::last);
-        playback::callback_routing::attach(*draining.renderer);
+        const auto attached = draining.attach();
         struct Streaming {
             Streaming() { wavplay::playback::callback_routing::set_streaming(true); }
             ~Streaming() { wavplay::playback::callback_routing::set_streaming(false); }
@@ -1406,8 +1387,8 @@ void test_overload_inquiry()
     TempFile file;
     const auto* path = file.write(wave({pcm16(2, 48000), {"data", samples(5)}}));
     ReportingDriver reporting;
-    const auto result = run_to_tick(reporting, start_track(reporting, path), 6);
-    expect("negotiated device dropout", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::underrun));
+    expect("negotiated device dropout", run_to_tick(reporting, start_track(reporting, path), 6),
+        wavplay::playback::PlaybackResult::underrun);
     expect("one capability inquiry", reporting.inquiries, 1);
     expect("reported dropout disposed", reporting.disposals, 1);
     for (const auto unsupported : {ASE_InvalidParameter, ASE_NotPresent, ASE_OK}) {
@@ -1417,9 +1398,8 @@ void test_overload_inquiry()
     }
     ReportingDriver broken;
     broken.reply = ASE_HWMalfunction;
-    if (expect_rejected(broken, path) != "ASIO overload inquiry failed: ASE_HWMalfunction (-999)") {
-        throw std::runtime_error("Unexpected error from failed overload inquiry");
-    }
+    expect_rejected_with(broken, path, "ASIO overload inquiry failed: ASE_HWMalfunction (-999)",
+        "Unexpected error from failed overload inquiry");
     expect("no buffers on hardware fault", broken.creates, 0);
 }
 
@@ -1437,9 +1417,8 @@ void test_overload_at_drain()
                 driver.message_notification(kAsioOverload, 0, nullptr, nullptr);
             }
         };
-        const auto result = play_in_session(driver, path, next);
-        expect("dropout reported during drain cleanup", static_cast<int>(result),
-            static_cast<int>(wavplay::playback::PlaybackResult::underrun));
+        expect("dropout reported during drain cleanup", play_in_session(driver, path, next),
+            wavplay::playback::PlaybackResult::underrun);
         expect("buffers released after late dropout", driver.disposals, 1);
         expect("second track clock settings after dropout", driver.set_rates.size(), 0);
         expect("starts after late dropout", driver.starts, 1);
@@ -1450,18 +1429,16 @@ void test_unwritable_output()
 {
     // The first sample fits in a writable page. The second one crosses into
     // a read-only page, so checking only the first address would be unsafe.
-    SYSTEM_INFO system{};
-    GetSystemInfo(&system);
-    auto* pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2ULL * system.dwPageSize,
-        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    const auto page = wavplay::core::page_size();
+    auto* pages = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2ULL * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     if (!pages) {
         throw std::runtime_error("Could not allocate the test buffer");
     }
     const auto free_pages = [](void* address) { VirtualFree(address, 0, MEM_RELEASE); };
     const std::unique_ptr<void, decltype(free_pages)> allocation(pages, free_pages);
-    auto* boundary = pages + system.dwPageSize;
+    auto* boundary = pages + page;
     DWORD previous{};
-    if (!VirtualProtect(boundary, system.dwPageSize, PAGE_READONLY, &previous)) {
+    if (!VirtualProtect(boundary, page, PAGE_READONLY, &previous)) {
         throw std::runtime_error("Could not protect the test buffer");
     }
     struct BrokenBuffer : MockAsio {
@@ -1489,17 +1466,21 @@ void test_unwritable_output()
 // At 44.1 kHz each slot holds one second, as in the prefetch ring suite.
 constexpr std::size_t ring_block = 44100;
 
+void drain_to_read_error(wavplay::stream::PrefetchRing& ring)
+{
+    std::vector<std::uint16_t> left(ring_block), right(ring_block);
+    for (auto status = wavplay::stream::BlockStatus::ready; status != wavplay::stream::BlockStatus::read_error;) {
+        status = await_block(ring, left.data(), right.data()).status;
+    }
+}
+
 void check_read_failure_before_start(std::chrono::milliseconds start_silence)
 {
     // The producer fails after priming but before B is prefilled. The segment does
     // not start and reports a read error, not a driver fault.
     TempFile file;
     const auto* path = file.write(wave({pcm16(2, 44100), pcm16_ramp(2, 2 * ring_block + 1)}));
-    auto lock = open_lock_handle(path);
-    const auto offset = static_cast<DWORD>(wavplay::media::WavReader(path).info().data_offset + 2 * ring_block * 4);
-    if (!LockFile(lock.get(), offset, 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock first refill");
-    }
+    const auto lock = lock_wav_frame(path, 2 * ring_block);
     auto ring = make_ring(path, {}, ring_block, wavplay::audio::int16_le);
     MockAsio driver;
     driver.sample_rate = 44100;
@@ -1508,17 +1489,14 @@ void check_read_failure_before_start(std::chrono::milliseconds start_silence)
         if (call == MockAsio::Call::latency) {
             // Buffers exist and B is not prefilled yet: drain the primed blocks until
             // the failed refill is the next thing the segment will observe.
-            std::vector<std::uint16_t> left(ring_block), right(ring_block);
-            for (auto status = wavplay::stream::BlockStatus::ready; status != wavplay::stream::BlockStatus::read_error;) {
-                status = await_block(ring, left.data(), right.data()).status;
-            }
+            drain_to_read_error(ring);
         }
     };
     const auto token = wavplay::playback::notifications().begin(44100);
     const std::atomic<bool> never_requested{};
     wavplay::playback::SegmentControl control{never_requested, never_requested};
-    const auto result = wavplay::playback::run_segment(driver, ring, token, control, nullptr, start_silence);
-    expect("read failure before start", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::read_error));
+    expect("read failure before start", wavplay::playback::run_segment(driver, ring, token, control, nullptr, start_silence),
+        wavplay::playback::PlaybackResult::read_error);
     expect("no start after a failed prefill", driver.starts, 0);
     expect("buffers released after a failed prefill", driver.disposals, 1);
     expect("failed prefill submitted no PCM", control.submitted_frames, 0);
@@ -1532,24 +1510,16 @@ void test_silent_switch_observes_read_failure()
     namespace playback = wavplay::playback;
     TempFile file;
     const auto* path = file.write(wave({pcm16(2, 44100), pcm16_ramp(2, 2 * ring_block + 1)}));
-    auto lock = open_lock_handle(path);
-    const auto offset = static_cast<DWORD>(wavplay::media::WavReader(path).info().data_offset + 2 * ring_block * 4);
-    if (!LockFile(lock.get(), offset, 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock first refill");
-    }
+    const auto lock = lock_wav_frame(path, 2 * ring_block);
     // Two blocks of start silence: prefilled B and the first switch.
     RoutedRenderer routed(path, {.rate = 44100, .width = ring_block, .start_silence = 2000ms});
     expect("start silence blocks", routed.renderer->start_silence_blocks(), 2);
     expect("start silence prefills B without a pop", routed.renderer->prefill(), wavplay::stream::BlockStatus::ready);
     // The test thread is the only consumer: take the primed blocks until the failed refill shows.
-    std::vector<std::uint16_t> left(ring_block), right(ring_block);
-    for (auto status = wavplay::stream::BlockStatus::ready; status != wavplay::stream::BlockStatus::read_error;) {
-        status = await_block(routed.ring, left.data(), right.data()).status;
-    }
+    drain_to_read_error(routed.ring);
     routed.poison(0);
     routed.poison(1);
-    const DetachOnExit detach_on_exit;
-    playback::callback_routing::attach(*routed.renderer);
+    const auto attached = routed.attach();
     playback::callback_routing::callbacks()->bufferSwitch(0, ASIOFalse);
     expect("a start-silence switch records the producer failure", playback::notifications().result(),
         playback::PlaybackResult::read_error);
@@ -1576,17 +1546,8 @@ void test_read_failure_after_last_callback()
     TempFile file;
     const auto* path = file.write(wave({pcm16(2, rate), pcm16_ramp(2, frames)}));
     // The lock handle shares writing and deletion, so the probe below fails only while the reader is open.
-    const auto handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, 0, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "open refill lock");
-    }
-    const std::unique_ptr<void, decltype(&CloseHandle)> lock(handle, &CloseHandle);
-    const auto offset = static_cast<DWORD>(
-        wavplay::media::WavReader(path).info().data_offset + locked_block * block_frames * 4);
-    if (!LockFile(lock.get(), offset, 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock a refill frame");
-    }
+    const auto lock = lock_wav_frame(path, locked_block * block_frames, 4,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
     std::atomic<DWORD> control_thread{};
     MockAsio driver;
     driver.buffer_size = {width, width, width, 0};
@@ -1629,13 +1590,7 @@ void check_callback_without_pcm(bool fail_read)
 {
     TempFile file;
     const auto* path = file.write(wave({pcm16(2, 44100), pcm16_ramp(2, 2 * ring_block + (fail_read ? 1 : 0))}));
-    auto lock = open_lock_handle(path);
-    if (fail_read) {
-        const auto offset = static_cast<DWORD>(wavplay::media::WavReader(path).info().data_offset + 2 * ring_block * 4);
-        if (!LockFile(lock.get(), offset, 0, 4, 0)) {
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock first refill");
-        }
-    }
+    const auto lock = fail_read ? lock_wav_frame(path, 2 * ring_block) : wavplay::core::UniqueHandle{};
     auto ring = make_ring(path, {}, ring_block, wavplay::audio::int16_le);
     MockAsio driver;
     driver.sample_rate = 44100;
@@ -1650,8 +1605,8 @@ void check_callback_without_pcm(bool fail_read)
             if (fail_read && result.status == wavplay::stream::BlockStatus::ready) {
                 result = await_block(ring, left.data(), right.data());
             }
-            expect("queue at first switch", static_cast<int>(result.status),
-                static_cast<int>(fail_read ? wavplay::stream::BlockStatus::read_error : wavplay::stream::BlockStatus::last));
+            expect("queue at first switch", result.status,
+                fail_read ? wavplay::stream::BlockStatus::read_error : wavplay::stream::BlockStatus::last);
         }
     };
     const auto token = wavplay::playback::notifications().begin(44100);
@@ -1664,13 +1619,13 @@ void check_callback_without_pcm(bool fail_read)
     expect_true("stack-owned request flags are not reported as locked", !setup->request_pages_locked);
     expect("fault exit retains earlier segments and the prefilled PCM",
         control.submitted_frames, previous_frames + ring_block);
-    expect("first stop reason", static_cast<int>(result),
-        static_cast<int>(fail_read ? wavplay::playback::PlaybackResult::read_error : wavplay::playback::PlaybackResult::underrun));
+    expect("first stop reason", result,
+        fail_read ? wavplay::playback::PlaybackResult::read_error : wavplay::playback::PlaybackResult::underrun);
     expect("submitted halves", driver.submitted.size(), 3);
-    expect("prefilled B contains audio", static_cast<int>(MockAsio::silent(driver.submitted[0])), 0);
-    expect("silence on fault", static_cast<int>(MockAsio::silent(driver.submitted[1])), 1);
-    expect("silence after fault", static_cast<int>(MockAsio::silent(driver.submitted[2])), 1);
-    expect("silence at stop", static_cast<int>(driver.silent_on_stop), 1);
+    expect_true("prefilled B contains audio", !MockAsio::silent(driver.submitted[0]));
+    expect_true("silence on fault", MockAsio::silent(driver.submitted[1]));
+    expect_true("silence after fault", MockAsio::silent(driver.submitted[2]));
+    expect_true("silence at stop", driver.silent_on_stop);
     expect("stops on PCM fault", driver.stops, 1);
     expect("disposals on PCM fault", driver.disposals, 1);
 }
@@ -1694,7 +1649,7 @@ void test_submitted_frames_after_partial_start()
         previous_frames + 2 * MockAsio::width);
     expect("partial start stops before count is published", driver.stops, 1);
     expect("partial start disposes its buffers", driver.disposals, 1);
-    expect("partial start's final callback is silent", static_cast<int>(driver.silent_on_stop), 1);
+    expect_true("partial start's final callback is silent", driver.silent_on_stop);
 }
 
 } // namespace

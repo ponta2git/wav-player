@@ -4,6 +4,8 @@
 #include "wavplay/asio/asio_error.h"
 #include "wavplay/asio/driver_queries.h"
 #include "wavplay/asio/driver_session.h"
+#include "wavplay/core/message_wait.h"
+#include "wavplay/core/win32.h"
 
 #include <windows.h>
 
@@ -18,8 +20,6 @@
 #include <memory>
 #include <stdexcept>
 #include <string_view>
-#include <system_error>
-#include <type_traits>
 
 namespace {
 
@@ -153,62 +153,22 @@ long asio_message(long selector, long value, void*, double*) noexcept
 
 ASIOCallbacks callbacks{switch_buffer, rate_changed, asio_message, nullptr};
 
-struct CloseEvent {
-    void operator()(HANDLE handle) const noexcept { CloseHandle(handle); }
-};
-
 // Returns true once event is set. Without an event, waits the full time.
 bool pump_messages(DWORD milliseconds, HANDLE event)
 {
-    using Clock = std::chrono::steady_clock;
-    const auto deadline = Clock::now() + std::chrono::milliseconds(milliseconds);
-    const DWORD handles = event ? 1 : 0;
-    for (;;) {
-        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
-        if (remaining.count() <= 0) {
-            return event && WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
-        }
-        const auto wake = MsgWaitForMultipleObjectsEx(handles, event ? &event : nullptr,
-            static_cast<DWORD>(remaining.count()), QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-        if (event && wake == WAIT_OBJECT_0) {
-            return true;
-        }
-        if (wake == WAIT_TIMEOUT) {
-            continue;
-        }
-        if (wake != WAIT_OBJECT_0 + handles) {
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "MsgWaitForMultipleObjectsEx");
-        }
-        MSG message{};
-        // A handler can keep posting work; recheck the event and deadline between dispatches.
-        if (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
-            if (message.message == WM_QUIT) {
-                PostQuitMessage(static_cast<int>(message.wParam));
-                throw std::runtime_error("WM_QUIT received during the lifecycle probe");
-            }
-            TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
+    const auto idle = event ? wavplay::core::UniqueHandle{} : wavplay::core::create_event();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(milliseconds);
+    switch (wavplay::core::wait_for_event_until(event ? event : idle.get(), deadline)) {
+    case wavplay::core::WaitResult::signaled:
+        return true;
+    case wavplay::core::WaitResult::timed_out:
+        return event && WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+    case wavplay::core::WaitResult::quit:
+        throw std::runtime_error("WM_QUIT received during the lifecycle probe");
+    case wavplay::core::WaitResult::failed:
+        wavplay::core::throw_last_error("MsgWaitForMultipleObjectsEx");
     }
-}
-
-// Zero bytes are silence for every integer and float PCM type. DSD is excluded.
-std::size_t sample_bytes(ASIOSampleType type)
-{
-    switch (type) {
-    case ASIOSTInt16LSB: case ASIOSTInt16MSB:
-        return 2;
-    case ASIOSTInt24LSB: case ASIOSTInt24MSB:
-        return 3;
-    case ASIOSTInt32LSB: case ASIOSTInt32MSB: case ASIOSTFloat32LSB: case ASIOSTFloat32MSB:
-    case ASIOSTInt32LSB16: case ASIOSTInt32LSB18: case ASIOSTInt32LSB20: case ASIOSTInt32LSB24:
-    case ASIOSTInt32MSB16: case ASIOSTInt32MSB18: case ASIOSTInt32MSB20: case ASIOSTInt32MSB24:
-        return 4;
-    case ASIOSTFloat64LSB: case ASIOSTFloat64MSB:
-        return 8;
-    default:
-        return 0;
-    }
+    return false;
 }
 
 const char* selector_name(long selector)
@@ -273,7 +233,7 @@ SilentRun silent_run(IASIO& driver, const wavplay::asio::DriverCapabilities& req
     SwitchLog log;
     log.samples.resize(start ? options.switches : 0);
     // A failed start can still call back until stop and detach finish.
-    std::unique_ptr<std::remove_pointer_t<HANDLE>, CloseEvent> done;
+    wavplay::core::UniqueHandle done;
     ASIOBufferInfo buffers[2]{{ASIOFalse, 0, {}}, {ASIOFalse, 1, {}}};
     const auto created = driver.createBuffers(buffers, 2, width, &callbacks);
     if (created != ASE_OK) {
@@ -304,7 +264,9 @@ SilentRun silent_run(IASIO& driver, const wavplay::asio::DriverCapabilities& req
                 throw std::runtime_error("Silent probe output changed or was not activated after createBuffers");
             }
             run.output_types[channel] = info.type;
-            const auto size = sample_bytes(info.type);
+            // Zero bytes are silence for every integer and float PCM type. DSD is excluded.
+            const auto format = wavplay::asio::to_sample_format(info.type);
+            const std::size_t size = format ? format->bytes() : 0;
             if (!size || (bytes && size != bytes)) {
                 throw std::runtime_error("Silent run requires two PCM outputs with the same sample size");
             }
@@ -322,10 +284,7 @@ SilentRun silent_run(IASIO& driver, const wavplay::asio::DriverCapabilities& req
             }
         }
         if (start) {
-            done.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
-            if (!done) {
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "CreateEventW");
-            }
+            done = wavplay::core::create_event();
             log.done = done.get();
             log.starting.store(true);
             active_switches.store(&log);
@@ -425,17 +384,34 @@ const char* scenario_steps(LifecycleScenario scenario)
     return "";
 }
 
+class ScopedEventLog {
+public:
+    ScopedEventLog() : events_(std::make_unique<EventLog>())
+    {
+        active_events.store(events_.get());
+    }
+    ~ScopedEventLog() { detach_callbacks(true); }
+    ScopedEventLog(const ScopedEventLog&) = delete;
+    ScopedEventLog& operator=(const ScopedEventLog&) = delete;
+
+    void collect(std::vector<DriverEvent>& out)
+    {
+        detach_callbacks(true);
+        out.assign(events_->entries, events_->entries + std::min(events_->count.load(), max_events));
+        print_events(out);
+    }
+
+private:
+    std::unique_ptr<EventLog> events_;
+};
+
 LifecycleReport run_scenario(LifecycleScenario scenario, const CLSID& clsid, HWND window,
     wavplay::asio::ActivateDriver activate, unsigned target_rate, const LifecycleProbeOptions& options,
     const wavplay::asio::DriverCapabilities* baseline)
 {
     LifecycleReport report{};
     report.scenario = scenario;
-    const auto events = std::make_unique<EventLog>();
-    struct Detach {
-        ~Detach() { detach_callbacks(true); }
-    } detach;
-    active_events.store(events.get());
+    ScopedEventLog events;
     wavplay::asio::DriverSession session(clsid, window, activate);
     auto& driver = session.driver();
     report.before = wavplay::asio::query_capabilities(driver);
@@ -477,9 +453,7 @@ LifecycleReport run_scenario(LifecycleScenario scenario, const CLSID& clsid, HWN
     report.after_target = wavplay::asio::query_capabilities(driver);
     print_capabilities("After target buffers were disposed", report.after_target);
     session.close();
-    detach_callbacks(true);
-    report.events.assign(events->entries, events->entries + std::min(events->count.load(), max_events));
-    print_events(report.events);
+    events.collect(report.events);
     return report;
 }
 
@@ -555,11 +529,7 @@ BufferProbeReport probe_asio_buffer(const wchar_t* clsid_text, long buffer_frame
     const auto window = make_asio_probe_window();
     BufferProbeReport report{};
     report.requested_frames = buffer_frames;
-    const auto events = std::make_unique<EventLog>();
-    struct Detach {
-        ~Detach() { detach_callbacks(true); }
-    } detach;
-    active_events.store(events.get());
+    ScopedEventLog events;
     wavplay::asio::DriverSession session(clsid, window.get(), activate);
     auto& driver = session.driver();
     report.before = wavplay::asio::query_capabilities(driver);
@@ -579,9 +549,7 @@ BufferProbeReport probe_asio_buffer(const wchar_t* clsid_text, long buffer_frame
         throw std::runtime_error("Driver clock changed during the fixed-rate buffer probe");
     }
     session.close();
-    detach_callbacks(true);
-    report.events.assign(events->entries, events->entries + std::min(events->count.load(), max_events));
-    print_events(report.events);
+    events.collect(report.events);
     return report;
 }
 

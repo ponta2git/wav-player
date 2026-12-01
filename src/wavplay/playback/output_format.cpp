@@ -9,18 +9,6 @@
 #include <stdexcept>
 
 namespace wavplay::playback {
-namespace {
-
-std::optional<audio::SampleFormat> playback_format_of(ASIOSampleType type, const audio::StreamFormat& source) noexcept
-{
-    const auto format = asio::to_sample_format(type);
-    if (!format || !audio::find_planar_converter(source, *format)) {
-        return std::nullopt;
-    }
-    return format;
-}
-
-} // namespace
 
 std::optional<audio::SampleFormat> negotiate_output_format(IASIO& driver, const audio::StreamFormat& source,
     std::array<ASIOSampleType, 2>* active_types, long output_pair)
@@ -30,6 +18,7 @@ std::optional<audio::SampleFormat> negotiate_output_format(IASIO& driver, const 
         return std::nullopt;
     }
     std::optional<audio::SampleFormat> pair;
+    ASIOSampleType first_type{};
     for (long channel = 0; channel < 2; ++channel) {
         ASIOChannelInfo info{};
         const auto error = asio::query_output_info(driver, output_pair - 1 + channel, info);
@@ -44,11 +33,15 @@ std::optional<audio::SampleFormat> negotiate_output_format(IASIO& driver, const 
             }
             (*active_types)[channel] = info.type;
         }
-        const auto format = playback_format_of(info.type, source);
-        if (!format || (pair && pair != format)) {
+        if (channel == 0) {
+            pair = asio::to_sample_format(info.type);
+            if (!pair || !audio::find_planar_converter(source, *pair)) {
+                return std::nullopt;
+            }
+            first_type = info.type;
+        } else if (info.type != first_type) {
             return std::nullopt;
         }
-        pair = format;
     }
     return pair;
 }

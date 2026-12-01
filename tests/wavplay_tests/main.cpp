@@ -292,6 +292,20 @@ int run_named_suites(Operands arguments)
     return selected ? run_suites(*selected) : 1;
 }
 
+struct ChildMode {
+    std::wstring_view flag;
+    int (*run)(Operands);
+};
+
+constexpr std::array child_modes{
+    ChildMode{L"--single-instance-child", wavplay_test::run_single_instance_child},
+    ChildMode{L"--player-options-child", wavplay_test::run_player_options_child},
+    ChildMode{L"--image-lock-child", wavplay_test::run_image_lock_child},
+    ChildMode{L"--leased-session-child", wavplay_test::run_leased_session_child},
+    ChildMode{L"--locked-segment-child", wavplay_test::run_locked_segment_child},
+    ChildMode{L"--default-timer-child", wavplay_test::run_default_timer_child},
+};
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv)
@@ -302,23 +316,8 @@ int wmain(int argc, wchar_t** argv)
         return supervise(all_suites(), wavplay_test::default_supervised_jobs());
     }
     const std::wstring_view mode(arguments[0]);
-    if (mode == L"--single-instance-child") {
-        return wavplay_test::run_single_instance_child(arguments.subspan(1));
-    }
-    if (mode == L"--player-options-child") {
-        return wavplay_test::run_player_options_child(arguments.subspan(1));
-    }
-    if (mode == L"--image-lock-child") {
-        return wavplay_test::run_image_lock_child(arguments.subspan(1));
-    }
-    if (mode == L"--leased-session-child") {
-        return wavplay_test::run_leased_session_child(arguments.subspan(1));
-    }
-    if (mode == L"--locked-segment-child") {
-        return wavplay_test::run_locked_segment_child(arguments.subspan(1));
-    }
-    if (mode == L"--default-timer-child") {
-        return wavplay_test::run_default_timer_child(arguments.subspan(1));
+    if (const auto child = std::ranges::find(child_modes, mode, &ChildMode::flag); child != child_modes.end()) {
+        return child->run(arguments.subspan(1));
     }
     if (mode == L"--test-product-startup") {
         return arguments.size() == 2 ? wavplay_test::run_product_startup_test(arguments[1]) : usage();

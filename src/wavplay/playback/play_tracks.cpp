@@ -25,13 +25,14 @@ PlaybackResult play_tracks(asio::DriverSession& session, std::vector<stream::Tra
 PlaybackResult play_tracks(asio::DriverSession& session, stream::TrackInput first, stream::TrackInput second,
     PlaybackDiagnostics* diagnostics)
 {
-    const RequestClaim claim;
-    asio::DriverLease device(session); // Released before the claim.
-    // This entry point offers no Pause or Stop: neither request is ever set.
-    const core::ResidentObject<std::atomic<bool>> never_requested;
-    SegmentControl control{*never_requested, *never_requested};
-    control.request_pages_locked = never_requested.locked();
-    return run_request(device, std::move(first), std::move(second), control, diagnostics);
+    const bool has_second = !stream::is_no_track(second);
+    std::vector<stream::TrackInput> tracks;
+    tracks.reserve(1 + static_cast<std::size_t>(has_second));
+    tracks.push_back(std::move(first));
+    if (has_second) {
+        tracks.push_back(std::move(second));
+    }
+    return play_tracks(session, std::move(tracks), diagnostics);
 }
 
 } // namespace wavplay::playback

@@ -86,6 +86,17 @@ void expect(std::string_view field, Actual actual, Expected expected,
     }
 }
 
+template<class Actual, class Expected>
+    requires std::same_as<Actual, bool> && std::same_as<Expected, bool>
+void expect(std::string_view field, Actual actual, Expected expected,
+    std::source_location location = std::source_location::current())
+{
+    if (actual != expected) {
+        fail(std::string(field) + ": expected " + (expected ? "true" : "false") + ", got " +
+            (actual ? "true" : "false") + detail::location_suffix(location));
+    }
+}
+
 inline void expect_true(std::string_view field, bool condition,
     std::source_location location = std::source_location::current())
 {

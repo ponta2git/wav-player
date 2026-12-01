@@ -67,9 +67,9 @@ void DriverSession::ReleaseDriver::operator()(IASIO* driver) const noexcept
 }
 
 DriverSession::DriverSession(const CLSID& clsid, HWND owner, ActivateDriver activate, DeviceSettings settings)
-    : clsid_(clsid), owner_(owner), activate_(activate), settings_(settings)
+    : clsid_(clsid), owner_(owner), activate_(std::move(activate)), settings_(settings)
 {
-    if (!owner || !activate) {
+    if (!owner || !activate_) {
         throw std::invalid_argument("ASIO init requires an owner window and driver factory");
     }
     settings_.validate();

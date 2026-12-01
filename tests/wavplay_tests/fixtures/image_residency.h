@@ -35,22 +35,28 @@ inline bool resident_and_locked(const void* address)
     return query.VirtualAttributes.Valid && query.VirtualAttributes.Locked;
 }
 
-// The pages of the image that are resident and locked, out of image_bytes() / page_size().
-inline std::size_t locked_image_pages()
+// The pages of [base, base + bytes) that are resident and locked.
+inline std::size_t locked_page_count(const void* base, std::size_t bytes)
 {
     const auto page = wavplay::core::page_size();
-    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages(image_bytes() / page);
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages(bytes / page);
     for (std::size_t index = 0; index < pages.size(); ++index) {
-        pages[index].VirtualAddress = reinterpret_cast<std::byte*>(&__ImageBase) + index * page;
+        pages[index].VirtualAddress = const_cast<std::byte*>(static_cast<const std::byte*>(base)) + index * page;
     }
     if (!QueryWorkingSetEx(GetCurrentProcess(), pages.data(), static_cast<DWORD>(pages.size() * sizeof(pages[0])))) {
-        wavplay::core::throw_last_error("QueryWorkingSetEx(image)");
+        wavplay::core::throw_last_error("QueryWorkingSetEx");
     }
     std::size_t locked = 0;
     for (const auto& entry : pages) {
         locked += entry.VirtualAttributes.Valid && entry.VirtualAttributes.Locked;
     }
     return locked;
+}
+
+// The pages of the image that are resident and locked, out of image_bytes() / page_size().
+inline std::size_t locked_image_pages()
+{
+    return locked_page_count(&__ImageBase, image_bytes());
 }
 
 } // namespace wavplay_test

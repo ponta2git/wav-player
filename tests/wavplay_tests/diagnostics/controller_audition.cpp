@@ -148,70 +148,70 @@ std::uint64_t submit(PlaybackController& controller, PlaybackCommand command)
     return receipt;
 }
 
-PlaybackSnapshot wait_for_state(PlaybackController& controller, Reporter& reporter, PlaybackState expected,
-    std::uint64_t receipt, std::chrono::milliseconds timeout)
+template <class Check, class OnTimeout>
+PlaybackSnapshot poll_controller(PlaybackController& controller, Reporter& reporter,
+    std::chrono::milliseconds timeout, Check&& check, OnTimeout&& on_timeout)
 {
     const auto deadline = Clock::now() + timeout;
     auto status = controller.snapshot();
     for (;;) {
         reporter.show(status);
         check_failure(status);
-        if (status.state == expected && status.settled >= receipt) {
+        if (check(status)) {
             return status;
         }
-        if (status.state == PlaybackState::closed ||
-            (status.state == PlaybackState::completed && status.settled >= receipt &&
-                expected != PlaybackState::closed && expected != PlaybackState::completed)) {
-            throw std::runtime_error("Playback ended before the requested controller operation completed");
-        }
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
         if (remaining <= 0ms) {
-            throw std::runtime_error(std::string("Timed out waiting for controller state ") + state_name(expected));
-        }
-        status = controller.wait_for_change(status.revision, remaining);
-    }
-}
-
-void hold_state(PlaybackController& controller, Reporter& reporter, PlaybackState expected,
-    std::chrono::milliseconds duration)
-{
-    const auto deadline = Clock::now() + duration;
-    auto status = controller.snapshot();
-    for (;;) {
-        reporter.show(status);
-        check_failure(status);
-        if (status.state != expected) {
-            throw std::runtime_error("Playback state changed before the timed controller operation");
-        }
-        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
-        if (remaining <= 0ms) {
-            return;
+            on_timeout();
+            return status;
         }
         // Explicit waits belong to this CLI thread, never to the UI-facing submit path.
         status = controller.wait_for_change(status.revision, remaining);
     }
 }
 
+PlaybackSnapshot wait_for_state(PlaybackController& controller, Reporter& reporter, PlaybackState expected,
+    std::uint64_t receipt, std::chrono::milliseconds timeout)
+{
+    return poll_controller(controller, reporter, timeout,
+        [&](const PlaybackSnapshot& status) {
+            if (status.state == expected && status.settled >= receipt) {
+                return true;
+            }
+            if (status.state == PlaybackState::closed ||
+                (status.state == PlaybackState::completed && status.settled >= receipt &&
+                    expected != PlaybackState::closed && expected != PlaybackState::completed)) {
+                throw std::runtime_error("Playback ended before the requested controller operation completed");
+            }
+            return false;
+        },
+        [&] { throw std::runtime_error(std::string("Timed out waiting for controller state ") + state_name(expected)); });
+}
+
+void hold_state(PlaybackController& controller, Reporter& reporter, PlaybackState expected,
+    std::chrono::milliseconds duration)
+{
+    (void)poll_controller(controller, reporter, duration,
+        [&](const PlaybackSnapshot& status) {
+            if (status.state != expected) {
+                throw std::runtime_error("Playback state changed before the timed controller operation");
+            }
+            return false;
+        },
+        [] {});
+}
+
 PlaybackSnapshot wait_for_progress(PlaybackController& controller, Reporter& reporter,
     std::uint64_t frames, std::chrono::milliseconds timeout)
 {
-    const auto deadline = Clock::now() + timeout;
-    auto status = controller.snapshot();
-    for (;;) {
-        reporter.show(status);
-        check_failure(status);
-        if (status.state != PlaybackState::playing) {
-            throw std::runtime_error("Playback ended before the same-item restart progress check");
-        }
-        if (status.position_frames >= frames) {
-            return status;
-        }
-        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now());
-        if (remaining <= 0ms) {
-            throw std::runtime_error("Timed out waiting for progress before the same-item restart");
-        }
-        status = controller.wait_for_change(status.revision, remaining);
-    }
+    return poll_controller(controller, reporter, timeout,
+        [&](const PlaybackSnapshot& status) {
+            if (status.state != PlaybackState::playing) {
+                throw std::runtime_error("Playback ended before the same-item restart progress check");
+            }
+            return status.position_frames >= frames;
+        },
+        [] { throw std::runtime_error("Timed out waiting for progress before the same-item restart"); });
 }
 
 } // namespace

@@ -51,7 +51,7 @@ inline constexpr std::array<std::uint32_t, 8> supported_sample_rates{
 
 [[nodiscard]] constexpr bool is_supported_sample_rate(std::uint32_t rate) noexcept
 {
-    return std::ranges::find(supported_sample_rates, rate) != supported_sample_rates.end();
+    return std::ranges::contains(supported_sample_rates, rate);
 }
 
 } // namespace wavplay::audio

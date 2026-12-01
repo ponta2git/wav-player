@@ -8,10 +8,7 @@
 #include "fixtures/wav_builder.h"
 
 #include <chrono>
-#include <array>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <future>
 #include <span>
 #include <stdexcept>
@@ -122,10 +119,10 @@ inline void check_silence_then_pcm(std::span<const MockAsio::Block> submitted, s
     std::span<const std::uint8_t> pcm, long width)
 {
     if (submitted.size() < silent_blocks + 2) {
-        throw std::runtime_error("Too few submitted blocks after the start silence");
+        fail("Too few submitted blocks after the start silence");
     }
     for (std::size_t i = 0; i < silent_blocks; ++i) {
-        expect("start silence block (0 is prefilled B)", static_cast<int>(MockAsio::silent(submitted[i])), 1);
+        expect_true("start silence block (0 is prefilled B)", MockAsio::silent(submitted[i]));
     }
     const auto audio = submitted.subspan(silent_blocks);
     check_submitted_pcm(audio, width, pcm, static_cast<long>(audio.size() - 2) * width, 3);
@@ -140,8 +137,8 @@ inline void check_fault(const wchar_t* path, long latency, long tick, long selec
     driver.fault_at = tick;
     driver.fault_selector = selector;
     const auto result = run_to_tick(driver, start_track(driver, path, next), tick);
-    expect("still playing when fault was injected", static_cast<int>(driver.state_before_fault.value()),
-        static_cast<int>(wavplay::playback::PlaybackResult::playing));
+    expect("still playing when fault was injected", driver.state_before_fault.value(),
+        wavplay::playback::PlaybackResult::playing);
     // MockAsio follows each injected notification with overload. That fatal
     // fault supersedes reinitialization, but never replaces another fatal fault.
     const auto expected = selector == kAsioOverload || selector == kAsioResetRequest || selector == kAsioBufferSizeChange ?
@@ -152,12 +149,12 @@ inline void check_fault(const wchar_t* path, long latency, long tick, long selec
     if (selector != kAsioOverload) {
         expect("notification acknowledged", driver.fault_reply, static_cast<long>(supported));
     }
-    expect("first fatal stop reason", static_cast<int>(result), static_cast<int>(expected));
+    expect("first fatal stop reason", result, expected);
     expect("stops after fault", driver.stops, 1);
     expect("disposals after fault", driver.disposals, 1);
     expect("next rate changes after fault", driver.set_rates.size(), 0);
-    expect("silence after fault", static_cast<int>(MockAsio::silent(driver.submitted.back())), 1);
-    expect("silence during stop after fault", static_cast<int>(driver.silent_on_stop), 1);
+    expect_true("silence after fault", MockAsio::silent(driver.submitted.back()));
+    expect_true("silence during stop after fault", driver.silent_on_stop);
 }
 
 inline std::string expect_rejected(MockAsio& driver, const wchar_t* path)
@@ -168,7 +165,7 @@ inline std::string expect_rejected(MockAsio& driver, const wchar_t* path)
     } catch (const std::runtime_error& error) {
         return error.what();
     }
-    throw std::runtime_error("expected playback to reject this setup");
+    fail("expected playback to reject this setup");
 }
 
 } // namespace wavplay_test

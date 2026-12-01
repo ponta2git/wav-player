@@ -6,7 +6,6 @@
 #include "wavplay/core/win32.h"
 #include "wavplay/playback/track_player.h"
 #include "wavplay/playlist/playlist.h"
-#include "wavplay/settings/device_config.h"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +13,6 @@
 #include <cassert>
 #include <condition_variable>
 #include <mutex>
-#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
@@ -156,27 +154,27 @@ struct PlaybackController::Impl {
         bool needs_wake{};
         {
             const std::lock_guard lock(gate);
+            const bool is_close = command == PlaybackCommand::close;
             // The worker's own Close (WM_CLOSE to the owner window, WM_QUIT on
             // its thread) carries no window. The GUI's Close that follows is
             // rejected below like any second Close, but the bounds it brings
             // are still the ones to save, until release() reads them.
-            if (command == PlaybackCommand::close && close_requested && placement && !window_to_save) {
+            if (is_close && close_requested && placement && !window_to_save) {
                 window_to_save = placement;
             }
             if (command < PlaybackCommand::play || command > PlaybackCommand::close ||
                 ((command == PlaybackCommand::select || command == PlaybackCommand::select_play) != track.has_value()) ||
                 (track && (!status.playlist || *track >= status.playlist->size())) ||
                 (command == PlaybackCommand::play && status.playlist && status.playlist->empty()) ||
-                close_requested || status.state == PlaybackState::closed ||
-                ((faulted || status.state == PlaybackState::reinitializing) && command != PlaybackCommand::close) ||
-                (queue.full() && command != PlaybackCommand::close)) {
+                close_requested ||
+                (!is_close && (faulted || status.state == PlaybackState::reinitializing || queue.full()))) {
                 return 0;
             }
             // Once a batch is pending the worker already has a wake to consume.
             // Close must still interrupt a Play barrier and bypass a full queue.
-            needs_wake = queue.empty() || command == PlaybackCommand::close;
+            needs_wake = queue.empty() || is_close;
             sequence = ++status.accepted;
-            if (command == PlaybackCommand::close) {
+            if (is_close) {
                 window_to_save = placement;
                 close_requested = true;
                 close_flag.store(true, std::memory_order_relaxed); // A hint only: gate orders the state.
@@ -201,37 +199,6 @@ struct PlaybackController::Impl {
     {
         const std::lock_guard lock(gate);
         return close_requested;
-    }
-
-    PlaybackSnapshot snapshot() const
-    {
-        const std::lock_guard lock(gate);
-        return status;
-    }
-
-    void snapshot(PlaybackSnapshot& into) const
-    {
-        const std::lock_guard lock(gate);
-        into = status;
-    }
-
-    bool refresh_snapshot(PlaybackSnapshot& into, std::uint64_t rendered_revision) const
-    {
-        const std::lock_guard lock(gate);
-        // State publications may coalesce with later progress. Compare the
-        // synchronized state stamp, never the kind of the last notification.
-        if (rendered_revision != 0 && into.revision == rendered_revision &&
-            !close_requested && !faulted && status.state == PlaybackState::playing &&
-            into.state == PlaybackState::playing && status.accepted == status.settled &&
-            into.state_revision == status.state_revision && into.current_index == status.current_index &&
-            into.selected_index == status.selected_index && into.sample_rate == status.sample_rate &&
-            into.frame_count == status.frame_count) {
-            into.revision = status.revision;
-            into.position_frames = status.position_frames;
-            return true;
-        }
-        into = status;
-        return false;
     }
 
     void fail_locked(std::exception_ptr error, PlaybackResult result)
@@ -304,18 +271,14 @@ struct PlaybackController::Impl {
 
     HWND create_window()
     {
-        static std::once_flag registered;
-        std::call_once(registered, [] {
-            WNDCLASSW cls{};
-            cls.lpfnWndProc = window_proc;
-            cls.hInstance = GetModuleHandleW(nullptr);
-            cls.lpszClassName = window_class;
-            if (!RegisterClassW(&cls)) {
-                core::throw_last_error("RegisterClassW");
-            }
-        });
+        const auto instance = GetModuleHandleW(nullptr);
+        WNDCLASSW cls{};
+        cls.lpfnWndProc = window_proc;
+        cls.hInstance = instance;
+        cls.lpszClassName = window_class;
+        core::register_window_class(cls, "RegisterClassW");
         const auto hwnd = CreateWindowExW(0, window_class, L"WAV Player", WS_OVERLAPPEDWINDOW,
-            0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), this);
+            0, 0, 0, 0, nullptr, nullptr, instance, this);
         if (!hwnd) {
             core::throw_last_error("CreateWindowExW");
         }
@@ -353,49 +316,51 @@ struct PlaybackController::Impl {
                         return;
                     }
                     if (front_waits_locked()) {
-                        if (queue.front().command == PlaybackCommand::select_play) {
-                            // Leave this request queued until teardown has completed.
-                            // Selection/play must never replace a live TrackPlayer.
-                            active->interrupt = Interrupt::stop;
-                            if (status.state != PlaybackState::stopping) {
-                                status.state = PlaybackState::stopping;
-                                publish_locked();
-                            }
-                            player->request_stop();
+                        if (queue.front().command != PlaybackCommand::select_play) {
+                            return; // Preserve the barrier until the current invocation returns.
                         }
-                        return; // Preserve the barrier until the current invocation returns.
-                    }
-                    const auto request = queue.pop();
-                    command = request.command;
-                    if (command == PlaybackCommand::select) {
-                        status.selected_index = request.track;
-                        status.track_error = {};
-                        active->delivered_sequence = request.sequence;
-                        // Selection is immediate, but its receipt cannot pass
-                        // an unstarted Play or unfinished Pause/Stop. Keep
-                        // dispatching so a following Stop still cancels setup
-                        // or the pause drain without waiting for another start.
-                        if (active->started && active->interrupt == Interrupt::none) {
-                            status.settled = request.sequence;
+                        // Leave this request queued until teardown has completed.
+                        // Selection/play must never replace a live TrackPlayer.
+                        active->interrupt = Interrupt::stop;
+                        if (status.state != PlaybackState::stopping) {
+                            status.state = PlaybackState::stopping;
+                            publish_locked();
                         }
-                    } else if (command == PlaybackCommand::play) {
-                        status.settled = request.sequence; // Already playing: no restart.
+                        command = PlaybackCommand::select_play;
                     } else {
-                        active->delivered_sequence = request.sequence;
-                        if (command == PlaybackCommand::stop) {
-                            active->interrupt = Interrupt::stop;
-                        } else if (active->interrupt == Interrupt::none) {
-                            active->interrupt = Interrupt::pause;
+                        const auto request = queue.pop();
+                        command = request.command;
+                        if (command == PlaybackCommand::select) {
+                            status.selected_index = request.track;
+                            status.track_error = {};
+                            active->delivered_sequence = request.sequence;
+                            // Selection is immediate, but its receipt cannot pass
+                            // an unstarted Play or unfinished Pause/Stop. Keep
+                            // dispatching so a following Stop still cancels setup
+                            // or the pause drain without waiting for another start.
+                            if (active->started && active->interrupt == Interrupt::none) {
+                                status.settled = request.sequence;
+                            }
+                        } else if (command == PlaybackCommand::play) {
+                            status.settled = request.sequence; // Already playing: no restart.
+                        } else {
+                            active->delivered_sequence = request.sequence;
+                            if (command == PlaybackCommand::stop) {
+                                active->interrupt = Interrupt::stop;
+                            } else if (active->interrupt == Interrupt::none) {
+                                active->interrupt = Interrupt::pause;
+                            }
+                            status.state = active->interrupt == Interrupt::stop ?
+                                PlaybackState::stopping : PlaybackState::pausing;
                         }
-                        status.state = active->interrupt == Interrupt::stop ?
-                            PlaybackState::stopping : PlaybackState::pausing;
+                        publish_locked();
                     }
-                    publish_locked();
                 }
             }
-            if (command == PlaybackCommand::close || command == PlaybackCommand::stop) {
+            if (command == PlaybackCommand::close || command == PlaybackCommand::select_play ||
+                command == PlaybackCommand::stop) {
                 player->request_stop();
-                if (command == PlaybackCommand::close) {
+                if (command != PlaybackCommand::stop) {
                     return;
                 }
             } else if (command == PlaybackCommand::pause) {
@@ -599,13 +564,18 @@ struct PlaybackController::Impl {
         return true;
     }
 
+    void pump_messages()
+    {
+        if (!core::pump_messages()) {
+            (void)submit(PlaybackCommand::close);
+        }
+    }
+
     static void poll_reinitialization(void* context) noexcept
     {
         auto& self = *static_cast<Impl*>(context);
         try {
-            if (!core::pump_messages()) {
-                (void)self.submit(PlaybackCommand::close);
-            }
+            self.pump_messages();
             if (self.closing()) {
                 self.player->request_stop();
             }
@@ -721,22 +691,22 @@ struct PlaybackController::Impl {
         }
         if (!faulted) {
             status.result = result;
-            if (result == PlaybackResult::completed) {
+            if (result == PlaybackResult::completed || refused) {
                 // EOF displays the completed item's full duration even if a
-                // different row was highlighted during its final seconds.
+                // different row was highlighted during its final seconds; a
+                // refusal selects the rejected item.
                 status.selected_index = player->track_index();
             }
             if (refused) {
-                status.selected_index = player->track_index();
                 // The refusal's own exception when it has one (a failed open or
                 // validation, an unsupported buffer width); otherwise the
                 // rate or format text.
                 status.track_error = std::move(refusal_error);
             }
-        }
-        if (!faulted && !close_requested) {
-            status.state = idle_state_after(result, refused);
-            status.settled = std::max(status.settled, delivered);
+            if (!close_requested) {
+                status.state = idle_state_after(result, refused);
+                status.settled = std::max(status.settled, delivered);
+            }
         }
         publish_locked();
     }
@@ -765,9 +735,7 @@ struct PlaybackController::Impl {
         if (wake == WAIT_FAILED) {
             core::throw_last_error("Controller message wait");
         }
-        if (!core::pump_messages()) {
-            (void)submit(PlaybackCommand::close);
-        }
+        pump_messages();
     }
 
     void control_loop(asio::DriverSession& session)
@@ -776,8 +744,8 @@ struct PlaybackController::Impl {
         for (;;) {
             // A continuous command producer must not starve WM_CLOSE or the
             // driver's window/COM traffic. No queue lock is held while dispatching.
-            if (handled == 0 && !core::pump_messages()) {
-                (void)submit(PlaybackCommand::close);
+            if (handled == 0) {
+                pump_messages();
             }
             report_idle_fault(&session);
             std::optional<QueuedCommand> request;
@@ -1025,11 +993,33 @@ PlaybackCommandState PlaybackController::command_state() const
     const std::lock_guard lock(impl_->gate);
     return impl_->status.command_state();
 }
-PlaybackSnapshot PlaybackController::snapshot() const { return impl_->snapshot(); }
-void PlaybackController::snapshot(PlaybackSnapshot& into) const { impl_->snapshot(into); }
+PlaybackSnapshot PlaybackController::snapshot() const
+{
+    const std::lock_guard lock(impl_->gate);
+    return impl_->status;
+}
+void PlaybackController::snapshot(PlaybackSnapshot& into) const
+{
+    const std::lock_guard lock(impl_->gate);
+    into = impl_->status;
+}
 bool PlaybackController::refresh_snapshot(PlaybackSnapshot& into, std::uint64_t rendered_revision) const
 {
-    return impl_->refresh_snapshot(into, rendered_revision);
+    const std::lock_guard lock(impl_->gate);
+    // State publications may coalesce with later progress. Compare the
+    // synchronized state stamp, never the kind of the last notification.
+    if (rendered_revision != 0 && into.revision == rendered_revision &&
+        !impl_->close_requested && !impl_->faulted && impl_->status.state == PlaybackState::playing &&
+        into.state == PlaybackState::playing && impl_->status.accepted == impl_->status.settled &&
+        into.state_revision == impl_->status.state_revision && into.current_index == impl_->status.current_index &&
+        into.selected_index == impl_->status.selected_index && into.sample_rate == impl_->status.sample_rate &&
+        into.frame_count == impl_->status.frame_count) {
+        into.revision = impl_->status.revision;
+        into.position_frames = impl_->status.position_frames;
+        return true;
+    }
+    into = impl_->status;
+    return false;
 }
 PlaybackSnapshot PlaybackController::wait_for_change(std::uint64_t revision, std::chrono::milliseconds timeout) const
 {
