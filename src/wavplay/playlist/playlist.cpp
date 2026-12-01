@@ -4,8 +4,8 @@
 #include "wavplay/media/read_only_file.h"
 #include "wavplay/media/wav_reader.h"
 
-#include <algorithm>
 #include <atomic>
+#include <cwchar>
 #include <limits>
 #include <optional>
 #include <span>
@@ -63,21 +63,23 @@ bool local_volume(const wchar_t* root) noexcept
     return media::is_local_drive_type(GetDriveTypeW(root));
 }
 
-bool playable_file(std::wstring_view path)
+bool playable_file(std::wstring_view path, std::wstring& file_path, std::wstring& volume)
 {
     const auto root_length = absolute_root(path);
     if (!root_length || path.size() >= 32768) { return false; }
     // An empty card reader or optical drive excludes the entry instead of
     // raising the system's no-disk dialog on this thread.
     const core::CriticalErrorScope critical_errors;
-    std::wstring root(path.substr(0, root_length));
-    std::ranges::replace(root, L'/', L'\\');
-    if (!local_volume(root.c_str())) { return false; }
+    wchar_t root[50]; // absolute_root returns 3, 7 or 49 characters.
+    std::wmemcpy(root, path.data(), root_length);
+    root[root_length] = L'\0';
+    if (root_length == 3) { root[2] = L'\\'; }
+    if (!local_volume(root)) { return false; }
 
-    const std::wstring file_path(path);
+    file_path.assign(path);
     // Follow volume mount points/junctions as well as the drive's initial root.
     // Querying a remote mapped drive was already excluded above.
-    std::wstring volume(path.size() + 1, L'\0');
+    volume.resize(path.size() + 1);
     if (!GetVolumePathNameW(file_path.c_str(), volume.data(), static_cast<DWORD>(volume.size())) ||
         !local_volume(volume.c_str())) { return false; }
     try {
@@ -103,6 +105,7 @@ std::optional<Playlist> parse(std::string_view utf8, const std::atomic<bool>& st
     // Repeated paths remain repeated rows, but a large PCM24/32 file only needs
     // one startup validation. Views refer to the stable decoded text above.
     std::unordered_map<std::wstring_view, bool> validated;
+    std::wstring volume;
     while (!remaining.empty()) {
         const auto end = remaining.find_first_of(L"\r\n");
         const auto line = remaining.substr(0, end);
@@ -114,9 +117,16 @@ std::optional<Playlist> parse(std::string_view utf8, const std::atomic<bool>& st
         // list. Only a hint to return early, ordering no other data: relaxed.
         if (stop.load(std::memory_order_relaxed)) { return std::nullopt; }
         const auto [entry, inserted] = validated.try_emplace(line, false);
-        if (inserted) { entry->second = playable_file(line); }
-        if (entry->second) { result.paths.emplace_back(line); }
-        else { ++result.excluded_count; }
+        if (inserted) {
+            std::wstring file_path;
+            entry->second = playable_file(line, file_path, volume);
+            if (entry->second) { result.paths.push_back(std::move(file_path)); }
+            else { ++result.excluded_count; }
+        } else if (entry->second) {
+            result.paths.emplace_back(line);
+        } else {
+            ++result.excluded_count;
+        }
     }
     return result;
 }
@@ -135,12 +145,12 @@ std::optional<Playlist> load(const wchar_t* path, const std::atomic<bool>& stop)
 
 Playlist parse(std::string_view utf8)
 {
-    return parse(utf8, never_stopped).value();
+    return *parse(utf8, never_stopped);
 }
 
 Playlist load(const wchar_t* path)
 {
-    return load(path, never_stopped).value();
+    return *load(path, never_stopped);
 }
 
 } // namespace wavplay::playlist
