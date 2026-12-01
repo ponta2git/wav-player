@@ -3,9 +3,10 @@
 #include "wavplay/core/alignment.h"
 #include "wavplay/core/win32.h"
 
+#include <cassert>
 #include <concepts>
 #include <cstddef>
-#include <limits>
+#include <cstdint>
 #include <memory>
 #include <new>
 #include <utility>
@@ -86,38 +87,27 @@ public:
     template<class... Args>
         requires std::constructible_from<T, Args...>
     explicit ResidentObject(Args&&... args)
-        : pages_(storage_size())
+        : pages_(sizeof(T))
     {
-        void* storage = pages_.data();
-        auto available = pages_.size();
-        auto* aligned = static_cast<T*>(std::align(alignof(T), sizeof(T), storage, available));
-        if (!aligned) {
-            throw std::bad_alloc(); // storage_size() reserves the full alignment slack.
-        }
-        object_ = std::construct_at(aligned, std::forward<Args>(args)...);
+        static_assert(alignof(T) <= 4096, "ResidentObject relies on page-aligned VirtualAlloc storage");
+        assert(reinterpret_cast<std::uintptr_t>(pages_.data()) % alignof(T) == 0);
+        std::construct_at(reinterpret_cast<T*>(pages_.data()), std::forward<Args>(args)...);
     }
 
-    ~ResidentObject() noexcept { std::destroy_at(object_); }
+    ~ResidentObject() noexcept { std::destroy_at(get()); }
     ResidentObject(const ResidentObject&) = delete;
     ResidentObject& operator=(const ResidentObject&) = delete;
     ResidentObject(ResidentObject&&) = delete;
     ResidentObject& operator=(ResidentObject&&) = delete;
 
-    [[nodiscard]] T* get() const noexcept { return object_; }
-    [[nodiscard]] T* operator->() const noexcept { return object_; }
-    [[nodiscard]] T& operator*() const noexcept { return *object_; }
+    [[nodiscard]] T* get() const noexcept { return std::launder(reinterpret_cast<T*>(pages_.data())); }
+    [[nodiscard]] T* operator->() const noexcept { return get(); }
+    [[nodiscard]] T& operator*() const noexcept { return *get(); }
     [[nodiscard]] bool locked() const noexcept { return pages_.locked(); }
     [[nodiscard]] std::size_t committed_size() const noexcept { return pages_.committed_size(); }
 
 private:
-    [[nodiscard]] static constexpr std::size_t storage_size() noexcept
-    {
-        static_assert(sizeof(T) <= std::numeric_limits<std::size_t>::max() - (alignof(T) - 1));
-        return sizeof(T) + alignof(T) - 1;
-    }
-
     PageAllocation pages_;
-    T* object_{};
 };
 
 } // namespace wavplay::core

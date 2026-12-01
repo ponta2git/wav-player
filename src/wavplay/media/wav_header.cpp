@@ -71,7 +71,7 @@ struct Rf64Sizes {
     std::uint64_t table_size(ReadOnlyFile& file, const ChunkHeader& chunk)
     {
         const auto id = load_le<std::uint32_t>(chunk.data());
-        auto cursor = std::find_if(cursors.begin(), cursors.end(), [id](const auto& entry) { return entry.id == id; });
+        auto cursor = std::ranges::find(cursors, id, &TableCursor::id);
         if (cursor == cursors.end()) {
             cursors.push_back({id, 0});
             cursor = cursors.end() - 1;
@@ -176,15 +176,23 @@ audio::StreamFormat read_format(ReadOnlyFile& file, std::uint64_t offset, std::u
     } else {
         throw std::runtime_error("Unsupported WAV format tag");
     }
-    if (floating && (valid_bits != 32 || bits != 32)) {
-        throw std::runtime_error("Unsupported Float32 valid bits or container size");
-    }
-    if (!floating && !((valid_bits == 16 && bits == 16) || (valid_bits == 24 && (bits == 24 || bits == 32)) ||
-        (valid_bits == 32 && bits == 32))) {
+    audio::SampleFormat sample;
+    if (floating) {
+        if (valid_bits != 32 || bits != 32) {
+            throw std::runtime_error("Unsupported Float32 valid bits or container size");
+        }
+        sample = audio::float32_le;
+    } else if (valid_bits == 16 && bits == 16) {
+        sample = audio::int16_le;
+    } else if (valid_bits == 24 && bits == 24) {
+        sample = audio::int24_le;
+    } else if (valid_bits == 24 && bits == 32) {
+        sample = audio::int24_in32_le;
+    } else if (valid_bits == 32 && bits == 32) {
+        sample = audio::int32_le;
+    } else {
         throw std::runtime_error("Unsupported PCM valid bits or container size");
     }
-    const auto sample = floating ? audio::float32_le : valid_bits == 16 ? audio::int16_le : valid_bits == 32 ? audio::int32_le :
-        bits == 24 ? audio::int24_le : audio::int24_in32_le;
     const audio::StreamFormat format{rate, channels, sample};
     if (load_le<std::uint16_t>(&fmt[12]) != format.frame_bytes() ||
         load_le<std::uint32_t>(&fmt[8]) != rate * format.frame_bytes()) {
