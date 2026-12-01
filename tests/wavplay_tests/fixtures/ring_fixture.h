@@ -2,6 +2,7 @@
 
 #include "wavplay/stream/gapless_run.h"
 #include "wavplay/stream/prefetch_ring.h"
+#include "fixtures/wav_builder.h"
 #include "framework/failure_reporting.h"
 
 #include <windows.h>
@@ -11,7 +12,6 @@
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
-#include <system_error>
 #include <thread>
 #include <utility>
 
@@ -68,13 +68,17 @@ inline wavplay::stream::PoppedBlock await_block(wavplay::stream::PrefetchRing& r
 }
 
 // A second handle on the file whose LockFile ranges deny the reader's ReadFile.
-inline auto open_lock_handle(const wchar_t* path)
+inline wavplay::core::UniqueHandle open_lock_handle(const wchar_t* path)
 {
-    const auto handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "open lock handle");
-    }
-    return std::unique_ptr<void, decltype(&CloseHandle)>(handle, &CloseHandle);
+    return open_read_handle(path);
+}
+
+// Locks `count` bytes starting `frame_bytes` into a WAV file's data chunk.
+inline wavplay::core::UniqueHandle lock_wav_frame(const wchar_t* path, std::uint64_t frame_bytes,
+    std::uint64_t count = 4, DWORD share = FILE_SHARE_READ)
+{
+    const auto offset = wavplay::media::WavReader(path).info().data_offset + frame_bytes;
+    return lock_file_range(path, offset, count, share);
 }
 
 } // namespace wavplay_test

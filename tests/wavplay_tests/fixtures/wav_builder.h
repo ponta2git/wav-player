@@ -1,5 +1,7 @@
 #pragma once
 
+#include "wavplay/core/win32.h"
+
 #include <windows.h>
 #include <winioctl.h>
 
@@ -10,7 +12,6 @@
 #include <cstdio>
 #include <initializer_list>
 #include <limits>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -68,21 +69,23 @@ inline Chunk ds64(std::uint64_t riff_size, std::uint64_t data_size, std::uint64_
     return {"ds64", std::move(payload)};
 }
 
+inline void append_chunk(Bytes& file, const Chunk& chunk, bool sentinel = false)
+{
+    if (chunk.id.size() != 4) { throw std::invalid_argument("WAV chunk ID must contain four bytes"); }
+    file.append_range(chunk.id);
+    file.append_range(le32(sentinel ? 0xffffffffU : static_cast<std::uint32_t>(chunk.payload.size())));
+    file.append_range(chunk.payload);
+    if (chunk.payload.size() % 2 != 0) { file.push_back(0); }
+}
+
 // Small, fully populated RF64 files for integration tests. Large/sparse files
 // use ds64() and explicit chunk headers so no logical size becomes a Bytes size.
 inline Bytes rf64(std::initializer_list<Chunk> chunks, std::uint64_t sample_count)
 {
     Bytes file{'R', 'F', '6', '4', 0xff, 0xff, 0xff, 0xff, 'W', 'A', 'V', 'E'};
-    const auto append = [&](const Chunk& chunk, bool sentinel) {
-        if (chunk.id.size() != 4) { throw std::invalid_argument("RF64 chunk ID must contain four bytes"); }
-        file.append_range(chunk.id);
-        file.append_range(le32(sentinel ? 0xffffffffU : static_cast<std::uint32_t>(chunk.payload.size())));
-        file.append_range(chunk.payload);
-        if (chunk.payload.size() % 2 != 0) { file.push_back(0); }
-    };
     const auto data = std::ranges::find(chunks, std::string_view("data"), &Chunk::id);
-    append(ds64(0, data == chunks.end() ? 0 : data->payload.size(), sample_count), false);
-    for (const auto& chunk : chunks) { append(chunk, chunk.id == "data"); }
+    append_chunk(file, ds64(0, data == chunks.end() ? 0 : data->payload.size(), sample_count));
+    for (const auto& chunk : chunks) { append_chunk(file, chunk, chunk.id == "data"); }
     std::ranges::copy(le64(file.size() - 8), file.begin() + 20);
     return file;
 }
@@ -90,14 +93,7 @@ inline Bytes rf64(std::initializer_list<Chunk> chunks, std::uint64_t sample_coun
 inline Bytes wave(std::initializer_list<Chunk> chunks)
 {
     Bytes file{'R', 'I', 'F', 'F', 0, 0, 0, 0, 'W', 'A', 'V', 'E'};
-    for (const auto& [id, payload] : chunks) {
-        file.append_range(id);
-        file.append_range(le32(static_cast<std::uint32_t>(payload.size())));
-        file.append_range(payload);
-        if (payload.size() % 2 != 0) {
-            file.push_back(0);
-        }
-    }
+    for (const auto& chunk : chunks) { append_chunk(file, chunk); }
     std::ranges::copy(le32(static_cast<std::uint32_t>(file.size() - 8)), file.begin() + 4);
     return file;
 }
@@ -187,68 +183,46 @@ inline Chunk float32_ramp(std::uint8_t channels, std::size_t frames, std::size_t
     return {"data", std::move(samples)};
 }
 
-// Little-endian frame indices on the left and their bitwise complements on the right.
+// Little-endian frame indices on the left and their bitwise complements on the
+// right. Byte generation never narrows through float.
+inline Chunk pcm_ramp(std::uint8_t channels, std::size_t frames, std::uint8_t bits,
+    std::size_t start = 0, bool extensible24_in32 = false)
+{
+    const std::size_t value_bytes = extensible24_in32 ? 3 : bits / 8;
+    const std::size_t sample_bytes = extensible24_in32 ? 4 : value_bytes;
+    Bytes samples(frames * channels * sample_bytes);
+    std::size_t offset = 0;
+    for (std::size_t frame = 0; frame < frames; ++frame) {
+        for (std::uint8_t channel = 0; channel < channels; ++channel) {
+            const auto bits_value = channel == 0 ? start + frame : ~(start + frame);
+            if (extensible24_in32) { samples[offset++] = 0; }
+            for (std::size_t byte = 0; byte < value_bytes; ++byte) {
+                samples[offset++] = static_cast<std::uint8_t>(bits_value >> (8 * byte));
+            }
+        }
+    }
+    return {"data", std::move(samples)};
+}
+
 inline Chunk pcm16_ramp(std::uint8_t channels, std::size_t frames, std::size_t start = 0)
 {
-    Bytes samples(frames * channels * 2);
-    std::size_t offset = 0;
-    for (std::size_t frame = 0; frame < frames; ++frame) {
-        for (std::uint8_t channel = 0; channel < channels; ++channel) {
-            const auto bits = channel == 0 ? start + frame : ~(start + frame);
-            samples[offset++] = static_cast<std::uint8_t>(bits);
-            samples[offset++] = static_cast<std::uint8_t>(bits >> 8);
-        }
-    }
-    return {"data", std::move(samples)};
+    return pcm_ramp(channels, frames, 16, start);
 }
 
-// The same frame indices and complements as pcm16_ramp, retaining all 24 bits.
 inline Chunk pcm24_ramp(std::uint8_t channels, std::size_t frames, std::size_t start = 0)
 {
-    Bytes samples(frames * channels * 3);
-    std::size_t offset = 0;
-    for (std::size_t frame = 0; frame < frames; ++frame) {
-        for (std::uint8_t channel = 0; channel < channels; ++channel) {
-            const auto bits = channel == 0 ? start + frame : ~(start + frame);
-            for (unsigned byte = 0; byte < 3; ++byte) {
-                samples[offset++] = static_cast<std::uint8_t>(bits >> (8 * byte));
-            }
-        }
-    }
-    return {"data", std::move(samples)};
+    return pcm_ramp(channels, frames, 24, start);
 }
 
-// Full-width signed PCM32 values; byte generation never narrows through float.
 inline Chunk pcm32_ramp(std::uint8_t channels, std::size_t frames, std::size_t start = 0)
 {
-    Bytes samples(frames * channels * 4);
-    std::size_t offset = 0;
-    for (std::size_t frame = 0; frame < frames; ++frame) {
-        for (std::uint8_t channel = 0; channel < channels; ++channel) {
-            const auto bits = channel == 0 ? start + frame : ~(start + frame);
-            for (unsigned byte = 0; byte < 4; ++byte) {
-                samples[offset++] = static_cast<std::uint8_t>(bits >> (8 * byte));
-            }
-        }
-    }
-    return {"data", std::move(samples)};
+    return pcm_ramp(channels, frames, 32, start);
 }
 
 // Extensible PCM24 in a 32-bit container: valid bits are MSB-aligned.
 inline Chunk pcm24_in32_ramp(std::uint8_t channels, std::size_t frames, std::size_t start = 0)
 {
-    Bytes samples(frames * channels * 4);
-    std::size_t offset = 0;
-    for (std::size_t frame = 0; frame < frames; ++frame) {
-        for (std::uint8_t channel = 0; channel < channels; ++channel) {
-            const auto bits = channel == 0 ? start + frame : ~(start + frame);
-            samples[offset++] = 0;
-            for (unsigned byte = 0; byte < 3; ++byte) {
-                samples[offset++] = static_cast<std::uint8_t>(bits >> (8 * byte));
-            }
-        }
-    }
-    return {"data", std::move(samples)};
+    return pcm_ramp(channels, frames, 24, start, true);
 }
 
 struct SparseRegion {
@@ -268,7 +242,7 @@ public:
         std::array<wchar_t, MAX_PATH> temp;
         const auto length = GetTempPath2W(static_cast<DWORD>(temp.size()), temp.data());
         if (length == 0) {
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "GetTempPath2W");
+            wavplay::core::throw_last_error("GetTempPath2W");
         }
         if (length >= temp.size()) {
             throw std::runtime_error("Temporary directory path exceeds MAX_PATH");
@@ -282,7 +256,7 @@ public:
         // A live process ID is unique. A directory left by an ended process
         // with the same ID is reused; GetTempFileNameW skips its names.
         if (!CreateDirectoryW(path_.c_str(), nullptr) && GetLastError() != ERROR_ALREADY_EXISTS) {
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "CreateDirectoryW");
+            wavplay::core::throw_last_error("CreateDirectoryW");
         }
     }
     ~FixtureDirectory() { RemoveDirectoryW(path_.c_str()); }
@@ -301,7 +275,7 @@ public:
     {
         static const FixtureDirectory directory;
         if (!GetTempFileNameW(directory.path(), L"wav", 0, path_.data())) {
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "GetTempFileNameW");
+            wavplay::core::throw_last_error("GetTempFileNameW");
         }
     }
 
@@ -309,19 +283,47 @@ public:
     TempFile(const TempFile&) = delete;
     TempFile& operator=(const TempFile&) = delete;
 
-    const wchar_t* write(const Bytes& bytes) const
+    const wchar_t* write_raw(const void* data, std::size_t size) const
     {
         std::FILE* stream{};
         const auto error = _wfopen_s(&stream, path_.data(), L"wb");
         if (!stream) {
             throw std::system_error(error, std::generic_category(), "open WAV fixture");
         }
-        const bool complete = bytes.empty() || std::fwrite(bytes.data(), 1, bytes.size(), stream) == bytes.size();
+        const bool complete = size == 0 || std::fwrite(data, 1, size, stream) == size;
         const int closed = std::fclose(stream);
         if (!complete || closed != 0) {
             throw std::runtime_error("Could not write the complete WAV fixture");
         }
         return path_.data();
+    }
+
+    const wchar_t* write(const Bytes& bytes) const { return write_raw(bytes.data(), bytes.size()); }
+    const wchar_t* write_text(std::string_view text) const { return write_raw(text.data(), text.size()); }
+
+    // Encodes wide playlist paths into strict UTF-8 and writes them to this file.
+    const wchar_t* write_playlist(std::initializer_list<std::wstring_view> entries,
+        std::string_view prefix = {}, std::string_view suffix = {}, std::string_view newline = "\n") const
+    {
+        std::string text(prefix);
+        for (const auto entry : entries) {
+            if (!entry.empty()) {
+                const auto needed = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, entry.data(),
+                    static_cast<int>(entry.size()), nullptr, 0, nullptr, nullptr);
+                if (needed <= 0) {
+                    wavplay::core::throw_last_error("encode playlist entry as UTF-8");
+                }
+                const auto offset = text.size();
+                text.resize(offset + static_cast<std::size_t>(needed));
+                if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, entry.data(),
+                        static_cast<int>(entry.size()), text.data() + offset, needed, nullptr, nullptr) != needed) {
+                    wavplay::core::throw_last_error("encode playlist entry as UTF-8");
+                }
+            }
+            text += newline;
+        }
+        text += suffix;
+        return write_text(text);
     }
 
     const wchar_t* write_sparse(std::uint64_t logical_size, std::initializer_list<SparseRegion> regions) const
@@ -339,23 +341,23 @@ public:
         const auto handle = CreateFileW(path_.data(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle == INVALID_HANDLE_VALUE) {
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "create sparse WAV");
+            wavplay::core::throw_last_error("create sparse WAV");
         }
-        const std::unique_ptr<void, decltype(&CloseHandle)> file(handle, &CloseHandle);
+        const wavplay::core::UniqueHandle file(handle);
         DWORD returned{};
         if (!DeviceIoControl(file.get(), FSCTL_SET_SPARSE, nullptr, 0, nullptr, 0, &returned, nullptr)) {
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "mark WAV sparse");
+            wavplay::core::throw_last_error("mark WAV sparse");
         }
         const auto seek = [&](std::uint64_t offset) {
             LARGE_INTEGER position;
             position.QuadPart = static_cast<LONGLONG>(offset);
             if (!SetFilePointerEx(file.get(), position, nullptr, FILE_BEGIN)) {
-                throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "seek sparse WAV");
+                wavplay::core::throw_last_error("seek sparse WAV");
             }
         };
         seek(logical_size);
         if (!SetEndOfFile(file.get())) {
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "size sparse WAV");
+            wavplay::core::throw_last_error("size sparse WAV");
         }
         for (const auto& region : regions) {
             seek(region.offset);
@@ -367,7 +369,7 @@ public:
         }
         FILE_STANDARD_INFO info{};
         if (!GetFileInformationByHandleEx(file.get(), FileStandardInfo, &info, sizeof(info))) {
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "query sparse WAV allocation");
+            wavplay::core::throw_last_error("query sparse WAV allocation");
         }
         if (info.AllocationSize.QuadPart < 0 || static_cast<std::uint64_t>(info.AllocationSize.QuadPart) > allocation_limit) {
             throw std::runtime_error("Sparse WAV unexpectedly occupies more than 1 MiB of disk space");
@@ -379,6 +381,49 @@ private:
     std::array<wchar_t, MAX_PATH> path_{};
 };
 
+// Opens an existing file for reading (for byte-range locking or sharing tests).
+inline wavplay::core::UniqueHandle open_read_handle(const wchar_t* path, DWORD share = FILE_SHARE_READ)
+{
+    const auto handle = CreateFileW(path, GENERIC_READ, share, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        wavplay::core::throw_last_error("CreateFileW(read fixture)");
+    }
+    return wavplay::core::UniqueHandle(handle);
+}
+
+inline void lock_file_bytes(HANDLE handle, std::uint64_t offset, std::uint64_t count)
+{
+    if (!LockFile(handle, static_cast<DWORD>(offset), static_cast<DWORD>(offset >> 32),
+            static_cast<DWORD>(count), static_cast<DWORD>(count >> 32))) {
+        wavplay::core::throw_last_error("LockFile(fixture)");
+    }
+}
+
+inline void unlock_file_bytes(HANDLE handle, std::uint64_t offset, std::uint64_t count)
+{
+    if (!UnlockFile(handle, static_cast<DWORD>(offset), static_cast<DWORD>(offset >> 32),
+            static_cast<DWORD>(count), static_cast<DWORD>(count >> 32))) {
+        wavplay::core::throw_last_error("UnlockFile(fixture)");
+    }
+}
+
+inline wavplay::core::UniqueHandle lock_file_range(const wchar_t* path, std::uint64_t offset,
+    std::uint64_t count = 4, DWORD share = FILE_SHARE_READ)
+{
+    auto handle = open_read_handle(path, share);
+    lock_file_bytes(handle.get(), offset, count);
+    return handle;
+}
+
+inline IO_COUNTERS process_io_counters()
+{
+    IO_COUNTERS counters{};
+    if (!GetProcessIoCounters(GetCurrentProcess(), &counters)) {
+        wavplay::core::throw_last_error("GetProcessIoCounters");
+    }
+    return counters;
+}
+
 // OPEN_EXISTING requests access without changing the file or marking it for deletion.
 inline DWORD probe_file_access(const wchar_t* path, DWORD access)
 {
@@ -388,7 +433,7 @@ inline DWORD probe_file_access(const wchar_t* path, DWORD access)
         return GetLastError();
     }
     if (!CloseHandle(handle)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "close probe handle");
+        wavplay::core::throw_last_error("close probe handle");
     }
     return ERROR_SUCCESS;
 }

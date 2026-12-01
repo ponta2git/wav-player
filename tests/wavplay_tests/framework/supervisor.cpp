@@ -43,18 +43,7 @@ struct Outcome {
 
 std::wstring own_path()
 {
-    std::wstring path(MAX_PATH, L'\0');
-    for (;;) {
-        const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-        if (length == 0) {
-            throw_last_error("GetModuleFileNameW");
-        }
-        if (length < path.size()) {
-            path.resize(length);
-            return path;
-        }
-        path.resize(path.size() * 2);
-    }
+    return own_executable_path();
 }
 
 #ifdef __SANITIZE_ADDRESS__
@@ -266,6 +255,22 @@ const char* label(Verdict verdict) noexcept
 }
 
 } // namespace
+
+std::wstring own_executable_path()
+{
+    std::wstring path(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+        if (length == 0) {
+            throw_last_error("GetModuleFileNameW");
+        }
+        if (length < path.size()) {
+            path.resize(length);
+            return path;
+        }
+        path.resize(path.size() * 2);
+    }
+}
 
 unsigned default_supervised_jobs() noexcept
 {

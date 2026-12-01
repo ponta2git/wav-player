@@ -82,7 +82,7 @@ public:
     {
         expect("remaining driver references", references, 0);
         expect("Release calls", releases, activations);
-        expect("driver used outside its lifetime/STA", static_cast<int>(bad_lifetime), 0);
+        expect_true("driver used outside its lifetime/STA", !bad_lifetime);
         // A leaked STA prevents opening an MTA after the session.
         const HRESULT result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (SUCCEEDED(result)) {
@@ -203,6 +203,114 @@ private:
         buffer_size = {frames, frames, frames, 0};
         latency = frames;
     }
+};
+
+// Shared by the controller and player-window suites. The caller owns this
+// fixture and passes activation() to the controller, whose STA activates it
+// once. Capture data is read only after an idle snapshot or after join().
+class ControllerDriver final : public MockAsio {
+public:
+    static constexpr long block = 48;
+    unsigned activations{}, inits{}, releases{}, references{}, overload_queries{};
+    DWORD owner_thread{};
+    HWND owner_window{};
+    bool bad_lifetime{}, initialized{}, fail_init{}, refuse_restore{}, notify_rate_changes{};
+    std::function<void()> on_init, on_release, on_future;
+    std::vector<std::vector<Block>> captures;
+
+    explicit ControllerDriver(bool packed24 = false, long frames = block)
+    {
+        buffer_size = {frames, frames, frames, 0};
+        next_width = frames;
+        latency = next_latency = 73;
+        left_type = right_type = next_left_type = next_right_type = packed24 ? ASIOSTInt24LSB : ASIOSTInt16LSB;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        note_owner();
+        bad_lifetime |= references != 1 || !IsWindow(owner_window);
+        if (on_release) { on_release(); }
+        ++releases;
+        initialized = false;
+        return --references;
+    }
+    ASIOBool init(void* window) override
+    {
+        note_owner();
+        ++inits;
+        owner_window = static_cast<HWND>(window);
+        bad_lifetime |= !IsWindow(owner_window) || GetWindowThreadProcessId(owner_window, nullptr) != owner_thread;
+        if (on_init) { on_init(); }
+        initialized = !fail_init;
+        return initialized ? ASIOTrue : ASIOFalse;
+    }
+    ASIOError future(long, void*) override
+    {
+        note_owner();
+        ++overload_queries;
+        if (on_future) { on_future(); }
+        return ASE_NotPresent;
+    }
+    ASIOError start() override
+    {
+        const std::lock_guard lock(clock_gate_);
+        started = std::promise<void>{};
+        return MockAsio::start();
+    }
+    ASIOError stop() override
+    {
+        const std::lock_guard lock(clock_gate_);
+        const auto result = MockAsio::stop();
+        if (result == ASE_OK) { captures.push_back(submitted); }
+        return result;
+    }
+    ASIOError setSampleRate(ASIOSampleRate rate) override
+    {
+        if (refuse_restore && rate == 44100) {
+            note_owner();
+            set_rates.push_back(rate);
+            return ASE_HWMalfunction;
+        }
+        const auto result = MockAsio::setSampleRate(rate);
+        if (result == ASE_OK && notify_rate_changes && rate_notification) { rate_notification(rate); }
+        return result;
+    }
+    void pulse()
+    {
+        const std::lock_guard lock(clock_gate_);
+        MockAsio::tick();
+    }
+    void check_closed() const
+    {
+        expect("controller releases driver references", references, 0);
+        expect("controller releases every activation", releases, activations);
+        expect("controller disposes every allocation", disposals, creates);
+        expect_true("all driver calls and the owner window stay on the STA", !bad_lifetime);
+        expect_true("controller worker is separate from submitter", owner_thread != GetCurrentThreadId());
+        expect("controller destroys its owner window after release", IsWindow(owner_window), FALSE);
+    }
+
+protected:
+    void check_entry(Call) override
+    {
+        note_owner();
+        bad_lifetime |= !initialized || references != 1;
+    }
+
+    IASIO* activated(const CLSID& clsid) override
+    {
+        owner_thread = GetCurrentThreadId();
+        bad_lifetime |= !in_sta() || references != 0 || !IsEqualCLSID(clsid, selected);
+        ++activations;
+        AddRef();
+        return this;
+    }
+
+private:
+    std::mutex clock_gate_;
+    void note_owner() { bad_lifetime |= !in_sta() || GetCurrentThreadId() != owner_thread; }
 };
 
 // Thread-timer callback that posts WM_QUIT (exit code 37) to interrupt an owner-thread wait.

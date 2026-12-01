@@ -36,6 +36,8 @@ struct ChildRun {
     std::string output; // Its stdout and stderr together.
 };
 
+[[nodiscard]] std::wstring own_executable_path();
+
 // Runs "<this executable> <arguments>" without a window and waits up to
 // `timeout`; a child still running then, and its descendants, are terminated
 // with exit_code::hung. The child starts only after joining its owning job;

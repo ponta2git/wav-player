@@ -28,6 +28,8 @@ namespace wavplay_test {
 
 // The CLSID test sessions open. RegisteredDriver refuses every other one.
 inline constexpr CLSID selected{0x76543210, 0x89ab, 0xcdef, {0x81, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef}};
+inline constexpr wchar_t selected_clsid[] = L"{76543210-89AB-CDEF-8123-456789ABCDEF}";
+inline constexpr char selected_clsid_narrow[] = "{76543210-89AB-CDEF-8123-456789ABCDEF}";
 // Exact-block rehearsals put PCM in prefilled B. Start silence has its own tests.
 inline constexpr std::chrono::milliseconds no_start_silence{};
 
