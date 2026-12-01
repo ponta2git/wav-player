@@ -3,6 +3,7 @@
 #include "wavplay/stream/prefetch_ring.h"
 #include "wavplay/stream/ring_layout.h"
 #include "framework/test_suite.h"
+#include "fixtures/image_residency.h"
 #include "fixtures/wav_builder.h"
 #include "fixtures/sample_oracle.h"
 #include "fixtures/wav_reader_fixture.h"
@@ -14,7 +15,6 @@
 #include "wavplay/core/win32.h"
 
 #include <objbase.h>
-#include <psapi.h>
 #include <winternl.h>
 
 #include <algorithm>
@@ -48,24 +48,65 @@ using namespace wavplay_test;
 constexpr std::size_t block = 44100;
 constexpr std::size_t frames = 3 * block + 3;
 
+void check_pcm16_ring_blocks(stream::PrefetchRing& ring, std::size_t width, std::size_t first, std::size_t total,
+    bool guarded = false)
+{
+    constexpr std::uint16_t guard = 0xa55a;
+    const std::size_t pad = guarded ? 1 : 0;
+    std::vector<std::uint16_t> left(width + 2 * pad, guard), right(width + 2 * pad, guard);
+    for (auto start = first; start < total; start += width) {
+        const auto result = await_block(ring, left.data() + pad, right.data() + pad);
+        const auto count = std::min(width, total - start);
+        const auto status = start + count == total ? stream::BlockStatus::last : stream::BlockStatus::ready;
+        expect("prefetch status", result.status, status);
+        expect("prefetch valid frames", result.valid_frames, count);
+        for (std::size_t i = 0; i < width; ++i) {
+            expect("prefetch left", left[pad + i], i < count ? static_cast<std::uint16_t>(start + i) : 0);
+            expect("prefetch right", right[pad + i], i < count ? static_cast<std::uint16_t>(~(start + i)) : 0);
+        }
+        if (guarded) {
+            for (const auto* plane : {&left, &right}) {
+                expect("prefetch leading guard", plane->front(), guard);
+                expect("prefetch trailing guard", plane->back(), guard);
+            }
+        }
+    }
+}
+
+void expect_stopped_ring_revoked(stream::PrefetchRing& ring, const wchar_t* path)
+{
+    ring.stop();
+    ring.stop();
+    constexpr std::uint8_t guard = 0xa5;
+    Bytes left(ring.block_bytes(), guard), right(ring.block_bytes(), guard);
+    const auto result = ring.consumer().pop(left.data(), right.data());
+    expect("stopped ring has no block", result.status, stream::BlockStatus::empty);
+    expect("stopped ring has no frames", result.valid_frames, 0);
+    expect("stopped ring preserves left", std::ranges::count(left, guard), left.size());
+    expect("stopped ring preserves right", std::ranges::count(right, guard), right.size());
+    expect_true("stopped producer is healthy", !ring.read_failed());
+    expect("stopped producer releases its WAV", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
+}
+
+void expect_read_file_lock_error(const std::exception_ptr& cause)
+{
+    expect_true("the refill keeps its failure cause", static_cast<bool>(cause));
+    try {
+        std::rethrow_exception(cause);
+    } catch (const std::system_error& error) {
+        expect_true("the refill failure is ReadFile's lock violation",
+            error.code() == std::error_code(ERROR_LOCK_VIOLATION, std::system_category()) &&
+            std::string_view(error.what()).starts_with("ReadFile"));
+    }
+}
+
 void check_sequence(const wchar_t* path, std::size_t width,
     const wchar_t* next = nullptr, std::size_t first_frames = frames)
 {
     auto ring = make_ring(path, next, width, audio::int16_le);
     expect("prefetch sample rate", ring.info().format.sample_rate, 44100);
     expect("first WAV frame count", ring.info().frame_count, first_frames);
-    std::vector<std::uint16_t> left(width), right(width);
-    for (std::size_t start = 0; start < frames; start += width) {
-        const auto result = await_block(ring, left.data(), right.data());
-        const auto count = std::min(width, frames - start);
-        const auto status = start + count == frames ? stream::BlockStatus::last : stream::BlockStatus::ready;
-        expect("prefetch status", static_cast<int>(result.status), static_cast<int>(status));
-        expect("prefetch valid frames", result.valid_frames, count);
-        for (std::size_t i = 0; i < width; ++i) {
-            expect("prefetch left", left[i], i < count ? static_cast<std::uint16_t>(start + i) : 0);
-            expect("prefetch right", right[i], i < count ? static_cast<std::uint16_t>(~(start + i)) : 0);
-        }
-    }
+    check_pcm16_ring_blocks(ring, width, 0, frames);
 }
 
 void expect_refill_failure(const wchar_t* path, std::size_t width, std::size_t good_blocks, const wchar_t* next = nullptr)
@@ -80,17 +121,17 @@ void expect_refill_failure(const wchar_t* path, std::size_t width, std::size_t g
         if (result.status == stream::BlockStatus::read_error) {
             expect("valid frames on first read error", result.valid_frames, 0);
             const auto again = ring.consumer().pop(left.data(), right.data());
-            expect("latched read error", static_cast<int>(again.status), static_cast<int>(stream::BlockStatus::read_error));
+            expect("latched read error", again.status, stream::BlockStatus::read_error);
             expect("valid frames on read error", again.valid_frames, 0);
             expect("left untouched on read error", std::ranges::count(left, poison), width);
             expect("right untouched on read error", std::ranges::count(right, poison), width);
             return;
         }
-        expect("buffer before failed refill", static_cast<int>(result.status), static_cast<int>(stream::BlockStatus::ready));
+        expect("buffer before failed refill", result.status, stream::BlockStatus::ready);
         expect("left before failed refill", left.front(), static_cast<std::uint16_t>(i * width));
         expect("right before failed refill", right.back(), static_cast<std::uint16_t>(~(i * width + width - 1)));
     }
-    throw std::runtime_error("prefetch published a block containing a locked PCM frame");
+    fail("prefetch published a block containing a locked PCM frame");
 }
 
 void check_packed_sequence(const wchar_t* path, const wchar_t* next)
@@ -107,7 +148,7 @@ void check_packed_sequence(const wchar_t* path, const wchar_t* next)
         const auto result = await_block(ring, left.data(), right.data());
         const auto count = std::min(width, frames - start);
         const auto status = start + count == frames ? stream::BlockStatus::last : stream::BlockStatus::ready;
-        expect("packed prefetch status", static_cast<int>(result.status), static_cast<int>(status));
+        expect("packed prefetch status", result.status, status);
         expect("packed valid frames", result.valid_frames, count);
         for (std::size_t i = 0; i < width; ++i) {
             const auto bits = static_cast<std::uint16_t>(start + i);
@@ -127,7 +168,7 @@ void expect_locked_read(auto operation)
         }
         return;
     }
-    throw std::runtime_error("expected initial prefetch to reject locked data");
+    fail("expected initial prefetch to reject locked data");
 }
 
 void check_gapless_refill()
@@ -144,11 +185,7 @@ void check_gapless_refill()
 
     // The second header still validates, but its first frame cannot complete
     // the mixed slot. That entire slot must stay private to the failed producer.
-    const auto data = static_cast<DWORD>(media::WavReader(next).info().data_offset);
-    auto lock = open_lock_handle(next);
-    if (!LockFile(lock.get(), data, 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock next track PCM frame");
-    }
+    const auto lock = lock_wav_frame(next, 0);
     expect_refill_failure(path, 96, first_frames / 96, next);
     expect_refill_failure(path, 47, first_frames / 47, next);
 }
@@ -160,9 +197,8 @@ void check_source_batch_sizes()
         Source{24, 1, 544, 5}, Source{24, 2, 544, 2}, Source{32, 1, 544, 3}, Source{32, 2, 544, 1},
         Source{16, 2, 8, 256}, Source{24, 2, 8, 170}, Source{32, 2, 8, 128}, Source{32, 2, 4096, 1}}) {
         TempFile file;
-        const auto samples = source.bits == 16 ? pcm16_ramp(source.channels, 16384) :
-            source.bits == 24 ? pcm24_ramp(source.channels, 16384) : pcm32_ramp(source.channels, 16384);
-        auto reader = stream::retain_playable_track(file.write(wave({pcm_integer(source.channels, 48000, source.bits), samples})));
+        auto reader = stream::retain_playable_track(file.write(wave({pcm_integer(source.channels, 48000, source.bits),
+            pcm_ramp(source.channels, 16384, source.bits)})));
         stream::GaplessRun run(std::move(reader), audio::int32_le, source.width, 8192);
         expect("source bytes determine the preferred batch", run.next_batch_blocks(), source.blocks);
     }
@@ -181,11 +217,7 @@ void check_source_batch_sizes()
 
 std::uint64_t source_read_operations()
 {
-    IO_COUNTERS counters{};
-    if (!GetProcessIoCounters(GetCurrentProcess(), &counters)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "GetProcessIoCounters");
-    }
-    return counters.ReadOperationCount;
+    return process_io_counters().ReadOperationCount;
 }
 
 void check_format_following_batches(bool narrow_first, bool partial_boundary)
@@ -311,25 +343,10 @@ void check_multiple_wraps()
         TempFile file;
         const auto* path = file.write(wave({pcm16(2, 44100), pcm16_ramp(2, total)}));
         auto ring = make_ring(path, {}, width, audio::int16_le);
-        std::vector<std::uint16_t> left(width + 2, 0xa55a), right(width + 2, 0xa55a);
-        for (std::size_t start = 0; start < total; start += width) {
-            const auto result = await_block(ring, left.data() + 1, right.data() + 1);
-            const auto count = std::min(width, total - start);
-            expect("multi-wrap status", static_cast<int>(result.status), static_cast<int>(
-                start + count == total ? stream::BlockStatus::last : stream::BlockStatus::ready));
-            expect("multi-wrap frames", result.valid_frames, count);
-            for (std::size_t i = 0; i < width; ++i) {
-                expect("multi-wrap left sample", left[i + 1], i < count ? static_cast<std::uint16_t>(start + i) : 0);
-                expect("multi-wrap right sample", right[i + 1], i < count ? static_cast<std::uint16_t>(~(start + i)) : 0);
-            }
-            for (const auto* plane : {&left, &right}) {
-                expect("multi-wrap leading guard", plane->front(), 0xa55a);
-                expect("multi-wrap trailing guard", plane->back(), 0xa55a);
-            }
-        }
+        check_pcm16_ring_blocks(ring, width, 0, total, true);
+        std::vector<std::uint16_t> left(width), right(width);
         expect("multi-wrap final block is consumed once",
-            static_cast<int>(ring.consumer().pop(left.data() + 1, right.data() + 1).status),
-            static_cast<int>(stream::BlockStatus::empty));
+            ring.consumer().pop(left.data(), right.data()).status, stream::BlockStatus::empty);
     }
 }
 
@@ -338,8 +355,8 @@ void check_stop_at_ring_boundaries()
     constexpr std::size_t width = 47;
     const auto layout = stream::plan_ring_layout(stream::plan_block_shape(width, 2), 8 * block, 44100);
     constexpr std::size_t batch_blocks = 43; // 8 KiB of stereo PCM16 in 47-frame blocks.
-    expect("batch and wake boundaries are distinct", static_cast<int>(batch_blocks < layout.wake_interval), 1);
-    expect("wake threshold splits a source batch", static_cast<int>(layout.wake_interval % batch_blocks != 0), 1);
+    expect_true("batch and wake boundaries are distinct", batch_blocks < layout.wake_interval);
+    expect_true("wake threshold splits a source batch", layout.wake_interval % batch_blocks != 0);
     TempFile file;
     const auto* path = file.write(wave({pcm16(2, 44100), pcm16_ramp(2, 8 * block)}));
     for (const auto threshold : {batch_blocks, layout.wake_interval, layout.capacity}) {
@@ -348,21 +365,11 @@ void check_stop_at_ring_boundaries()
             std::array<std::uint16_t, width> left{}, right{};
             for (std::size_t index = 0; index < count; ++index) {
                 const auto result = await_block(ring, left.data(), right.data());
-                expect("ring-boundary pre-stop status", static_cast<int>(result.status),
-                    static_cast<int>(stream::BlockStatus::ready));
+                expect("ring-boundary pre-stop status", result.status, stream::BlockStatus::ready);
                 expect("ring-boundary pre-stop left", left.front(), static_cast<std::uint16_t>(index * width));
                 expect("ring-boundary pre-stop right", right.back(), static_cast<std::uint16_t>(~(index * width + width - 1)));
             }
-            ring.stop();
-            ring.stop();
-            std::ranges::fill(left, 0xa55a);
-            std::ranges::fill(right, 0xa55a);
-            const auto result = ring.consumer().pop(left.data(), right.data());
-            expect("remaining blocks are revoked on stop", static_cast<int>(result.status), static_cast<int>(stream::BlockStatus::empty));
-            expect("stopped ring has no frames", result.valid_frames, 0);
-            expect("ring-boundary stop preserves left", std::ranges::count(left, 0xa55a), left.size());
-            expect("ring-boundary stop preserves right", std::ranges::count(right, 0xa55a), right.size());
-            expect("ring-boundary stop releases the WAV", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
+            expect_stopped_ring_revoked(ring, path);
         }
     }
 }
@@ -382,8 +389,8 @@ void check_mono_join()
         for (std::size_t start = 0; start < frames; start += width) {
             const auto result = await_block(ring, left.data(), right.data());
             const auto count = std::min(width, frames - start);
-            expect("mono join status", static_cast<int>(result.status),
-                static_cast<int>(start + count == frames ? stream::BlockStatus::last : stream::BlockStatus::ready));
+            expect("mono join status", result.status,
+                start + count == frames ? stream::BlockStatus::last : stream::BlockStatus::ready);
             expect("mono join valid frames", result.valid_frames, count);
             for (std::size_t i = 0; i < width; ++i) {
                 const auto frame = start + i;
@@ -433,25 +440,52 @@ void check_refill_block(const Bytes& guarded, const Bytes& plane, std::size_t st
     }
 }
 
+void check_wrapped_ring_refill(const wchar_t* path, const wchar_t* next, const audio::SampleFormat& output,
+    std::size_t total_frames, std::size_t first_frames, std::size_t expected_source_frame_bytes,
+    const std::array<Bytes, 2>& expected)
+{
+    const auto sample_bytes = output.bytes();
+    // Eight frames place small left/right payloads in one cache line. 64 is
+    // dense for all integer widths; 47 always has gaps. At 544, packed output
+    // has a gap while 16/32-bit output remains dense.
+    for (const auto width : refill_widths) {
+        auto ring = make_ring(path, next, width, output);
+        expect_true("ring pages locked", ring.pages_locked());
+        const auto layout = stream::plan_ring_layout(stream::plan_block_shape(width, sample_bytes), total_frames, 44100);
+        expect_true("seam follows the initially filled ring", layout.capacity * width < first_frames);
+        expect_true("seam splits a slot", first_frames % width != 0);
+        expect("source frame width", ring.info().format.frame_bytes(), expected_source_frame_bytes);
+        expect("output block bytes", ring.block_bytes(), width * sample_bytes);
+        Bytes left(ring.block_bytes() + 2, refill_guard), right(left.size(), refill_guard);
+        for (std::size_t start = 0; start < total_frames; start += width) {
+            const auto result = await_block(ring, left.data() + 1, right.data() + 1);
+            const auto count = std::min(width, total_frames - start);
+            expect("refill status", result.status,
+                start + count == total_frames ? stream::BlockStatus::last : stream::BlockStatus::ready);
+            expect("refill valid frames", result.valid_frames, count);
+            check_refill_block(left, expected[0], start, sample_bytes, 0);
+            check_refill_block(right, expected[1], start, sample_bytes, 1);
+        }
+        ring.stop();
+        expect_true("completed producer has no read failure", !ring.read_failed());
+        expect("first source released after wrap", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
+        expect("second source released after wrap", probe_file_access(next, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
+    }
+}
+
 void check_wide_pcm_refill(std::uint8_t source_bits, bool extensible_first = false, bool extensible_second = false,
     std::initializer_list<ASIOSampleType> output_types = {ASIOSTInt24LSB, ASIOSTInt32LSB},
     bool rf64_first = false, bool rf64_second = false)
 {
     constexpr std::size_t first_frames = 2 * block + 2 * 544 + 17;
     const std::size_t source_start = source_bits == 16 ? 0x7ff0 : source_bits == 24 ? 0x7ffff0 : 0x7ffffff0;
-    const std::size_t source_bytes = source_bits / 8;
-    const std::size_t first_storage_bytes = extensible_first ? 4 : source_bytes;
-    const auto data = [&](std::uint8_t channels, std::size_t count, std::size_t first, bool extensible) {
-        if (extensible) { return pcm24_in32_ramp(channels, count, first); }
-        return source_bits == 16 ? pcm16_ramp(channels, count, first) :
-            source_bits == 24 ? pcm24_ramp(channels, count, first) : pcm32_ramp(channels, count, first);
-    };
+    const std::size_t first_storage_bytes = extensible_first ? 4 : source_bits / 8;
     for (const auto channels : {std::uint8_t{1}, std::uint8_t{2}}) {
         TempFile first, second;
         const auto first_chunks = {extensible_first ? extensible_pcm(channels, 44100, 24, 32) : pcm_integer(channels, 44100, source_bits),
-            data(channels, first_frames, source_start, extensible_first)};
+            pcm_ramp(channels, first_frames, source_bits, source_start, extensible_first)};
         const auto second_chunks = {extensible_second ? extensible_pcm(2, 44100, 24, 32) : pcm_integer(2, 44100, source_bits),
-            data(2, frames - first_frames, source_start + first_frames, extensible_second)};
+            pcm_ramp(2, frames - first_frames, source_bits, source_start + first_frames, extensible_second)};
         const auto* path = first.write(rf64_first ? rf64(first_chunks, first_frames) : wave(first_chunks));
         const auto* next = second.write(rf64_second ? rf64(second_chunks, frames - first_frames) : wave(second_chunks));
         for (const auto type : output_types) {
@@ -459,43 +493,13 @@ void check_wide_pcm_refill(std::uint8_t source_bits, bool extensible_first = fal
             if (oracle.valid_bits < source_bits) { continue; }
             const auto output = asio::to_sample_format(type).value();
             expect("oracle container bytes", output.bytes(), oracle.bytes);
-            const auto sample_bytes = oracle.bytes;
-            const auto expected = expected_refill_planes(frames, sample_bytes, [&](std::size_t frame, std::size_t channel) {
+            const auto expected = expected_refill_planes(frames, oracle.bytes, [&](std::size_t frame, std::size_t channel) {
                 const auto left = source_start + frame;
                 const auto bits = channel == 0 || (channels == 1 && frame < first_frames) ? left : ~left;
                 const auto canonical = le32(static_cast<std::uint32_t>(bits));
                 return expected_integer_sample(canonical.data(), source_bits, oracle);
             });
-            // Eight frames place small left/right payloads in one cache line.
-            // 64 is dense for all integer widths; 47 always has gaps. At 544,
-            // packed output has a gap while 16/32-bit output remains dense.
-            for (const auto width : refill_widths) {
-                auto ring = make_ring(path, next, width, output);
-                expect("wide PCM ring pages locked", static_cast<int>(ring.pages_locked()), 1);
-                const auto layout = stream::plan_ring_layout(stream::plan_block_shape(width, sample_bytes),
-                    frames, 44100);
-                expect("wide PCM seam follows the initially filled ring",
-                    static_cast<int>(layout.capacity * width < first_frames), 1);
-                expect("wide PCM seam splits a slot", static_cast<int>(first_frames % width != 0), 1);
-                expect("wide PCM source frame width", ring.info().format.frame_bytes(), channels * first_storage_bytes);
-                expect("wide PCM output block bytes", ring.block_bytes(), width * sample_bytes);
-                Bytes left(ring.block_bytes() + 2, refill_guard), right(left.size(), refill_guard);
-                // The run exceeds the two-second ring. Its mono/stereo seam
-                // comes after the wrap, inside a slot and an 8 KiB source batch.
-                for (std::size_t start = 0; start < frames; start += width) {
-                    const auto result = await_block(ring, left.data() + 1, right.data() + 1);
-                    const auto count = std::min(width, frames - start);
-                    expect("wide PCM refill status", static_cast<int>(result.status), static_cast<int>(
-                        start + count == frames ? stream::BlockStatus::last : stream::BlockStatus::ready));
-                    expect("wide PCM refill valid frames", result.valid_frames, count);
-                    check_refill_block(left, expected[0], start, sample_bytes, 0);
-                    check_refill_block(right, expected[1], start, sample_bytes, 1);
-                }
-                ring.stop();
-                expect("wide PCM completed producer has no read failure", static_cast<int>(ring.read_failed()), 0);
-                expect("wide PCM first source released after wrap", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
-                expect("wide PCM second source released after wrap", probe_file_access(next, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
-            }
+            check_wrapped_ring_refill(path, next, output, frames, first_frames, channels * first_storage_bytes, expected);
         }
     }
 }
@@ -534,62 +538,28 @@ void check_float_ring(const FloatOutputCase& target, FloatRingJoin join,
             const auto offset = (source_frame * source_channels + (source_channels == 1 ? 0 : channel)) * (source_bits / 8);
             return expected_float_sample(data.data() + offset, source_bits, target, in_first ? first_float : second_float);
         });
-        for (const auto width : refill_widths) {
-            auto ring = make_ring(path, next, width, output);
-            const auto layout = stream::plan_ring_layout(stream::plan_block_shape(width, target.bytes),
-                total_frames, 44100);
-            expect("float ring wraps before the join", static_cast<int>(layout.capacity * width < first_frames), 1);
-            expect("float join splits a slot", static_cast<int>(first_frames % width != 0), 1);
-            expect("float ring source frame width", ring.info().format.frame_bytes(), channels * (first_bits / 8));
-            expect("float ring output bytes", ring.block_bytes(), width * target.bytes);
-            expect("float ring pages locked", static_cast<int>(ring.pages_locked()), 1);
-            Bytes left(ring.block_bytes() + 2, refill_guard), right(left.size(), refill_guard);
-            for (std::size_t start = 0; start < total_frames; start += width) {
-                const auto popped = await_block(ring, left.data() + 1, right.data() + 1);
-                const auto count = std::min(width, total_frames - start);
-                expect("float ring status", static_cast<int>(popped.status), static_cast<int>(
-                    start + count == total_frames ? stream::BlockStatus::last : stream::BlockStatus::ready));
-                expect("float ring valid frames include signed zeros", popped.valid_frames, count);
-                check_refill_block(left, expected[0], start, target.bytes, 0);
-                check_refill_block(right, expected[1], start, target.bytes, 1);
-            }
-            ring.stop();
-            expect("float ring producer completed without read failure", static_cast<int>(ring.read_failed()), 0);
-            expect("float ring releases first input", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
-            expect("float ring releases second input", probe_file_access(next, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
-        }
+        check_wrapped_ring_refill(path, next, output, total_frames, first_frames, channels * (first_bits / 8), expected);
     }
 }
 
 void check_wide_pcm_stop(std::uint8_t source_bits, bool extensible = false)
 {
     constexpr std::size_t width = 47;
-    constexpr std::uint8_t guard = 0xa5;
     for (const auto channels : {std::uint8_t{1}, std::uint8_t{2}}) {
         // A short run joins before playback; the long run blocks a live
         // producer with unread PCM. Stop must revoke both forms of buffering.
         for (const auto count : {std::size_t{7}, frames}) {
             TempFile file;
             const auto* path = file.write(wave({extensible ? extensible_pcm(channels, 44100, 24, 32) : pcm_integer(channels, 44100, source_bits),
-                extensible ? pcm24_in32_ramp(channels, count) : source_bits == 24 ? pcm24_ramp(channels, count) : pcm32_ramp(channels, count)}));
+                pcm_ramp(channels, count, source_bits, 0, extensible)}));
             for (const bool consume_first : {false, true}) {
                 auto ring = make_ring(path, {}, width, source_bits == 24 ? audio::int24_le : audio::int32_le);
-                Bytes left(ring.block_bytes(), guard), right(left.size(), guard);
                 if (consume_first) {
+                    Bytes left(ring.block_bytes()), right(ring.block_bytes());
                     const auto result = await_block(ring, left.data(), right.data());
                     expect("wide PCM pre-stop frames", result.valid_frames, std::min(width, count));
                 }
-                ring.stop();
-                ring.stop();
-                std::ranges::fill(left, guard);
-                std::ranges::fill(right, guard);
-                const auto result = ring.consumer().pop(left.data(), right.data());
-                expect("wide PCM stopped ring has no block", static_cast<int>(result.status), static_cast<int>(stream::BlockStatus::empty));
-                expect("wide PCM stopped ring has no frames", result.valid_frames, 0);
-                expect("wide PCM stopped ring preserves left", std::ranges::count(left, guard), left.size());
-                expect("wide PCM stopped ring preserves right", std::ranges::count(right, guard), right.size());
-                expect("wide PCM stopped producer is healthy", static_cast<int>(ring.read_failed()), 0);
-                expect("wide PCM stopped producer releases its WAV", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
+                expect_stopped_ring_revoked(ring, path);
             }
         }
     }
@@ -600,7 +570,7 @@ SIZE_T minimum_working_set()
     SIZE_T minimum{}, maximum{};
     DWORD flags{};
     if (!GetProcessWorkingSetSizeEx(GetCurrentProcess(), &minimum, &maximum, &flags)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "GetProcessWorkingSetSizeEx");
+        core::throw_last_error("GetProcessWorkingSetSizeEx");
     }
     return minimum;
 }
@@ -613,22 +583,10 @@ void check_locked_pages()
     {
         constexpr std::size_t bytes = 1024 * 1024;
         const core::PageAllocation pages(bytes);
-        expect("pages locked", static_cast<int>(pages.locked()), 1);
-        expect("quota grown by the allocation", static_cast<int>(minimum_working_set() >= before + bytes), 1);
-        SYSTEM_INFO system{};
-        GetSystemInfo(&system);
-        std::vector<PSAPI_WORKING_SET_EX_INFORMATION> query(bytes / system.dwPageSize);
-        for (std::size_t i = 0; i < query.size(); ++i) {
-            query[i].VirtualAddress = pages.data() + i * system.dwPageSize;
-        }
-        if (!QueryWorkingSetEx(GetCurrentProcess(), query.data(), static_cast<DWORD>(query.size() * sizeof(query[0])))) {
-            throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "QueryWorkingSetEx");
-        }
-        for (const auto& page : query) {
-            if (!page.VirtualAttributes.Valid || !page.VirtualAttributes.Locked) {
-                throw std::runtime_error("a locked allocation page is not resident and locked");
-            }
-        }
+        expect_true("pages locked", pages.locked());
+        expect_true("quota grown by the allocation", minimum_working_set() >= before + bytes);
+        expect("every allocation page is resident and locked", locked_page_count(pages.data(), bytes),
+            bytes / core::page_size());
         expect("zero-filled first byte", static_cast<int>(pages.data()[0]), 0);
         expect("zero-filled last byte", static_cast<int>(pages.data()[bytes - 1]), 0);
     }
@@ -637,9 +595,9 @@ void check_locked_pages()
     TempFile file;
     const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 48000)}));
     auto ring = make_ring(path, {}, 512, audio::int16_le);
-    expect("ring pages locked", static_cast<int>(ring.pages_locked()), 1);
-    expect("ring metadata pages locked", static_cast<int>(ring.metadata_pages_locked()), 1);
-    expect("ring pages and metadata fit the budget", static_cast<int>(ring.committed_size() <= 16 * 1024 * 1024), 1);
+    expect_true("ring pages locked", ring.pages_locked());
+    expect_true("ring metadata pages locked", ring.metadata_pages_locked());
+    expect_true("ring pages and metadata fit the budget", ring.committed_size() <= 16 * 1024 * 1024);
 }
 
 void check_resident_consumer_view()
@@ -665,7 +623,7 @@ void check_resident_consumer_view()
     }
     std::array<std::uint16_t, 8> left{}, right{};
     for (std::size_t start = 0; start < 19; start += left.size()) {
-        expect("resident consumer observes a healthy producer", static_cast<int>(consumer.read_failed()), 0);
+        expect_true("resident consumer observes a healthy producer", !consumer.read_failed());
         const auto result = consumer.pop(left.data(), right.data());
         const auto count = std::min<std::size_t>(left.size(), 19 - start);
         expect("resident consumer valid frames", result.valid_frames, count);
@@ -689,9 +647,9 @@ void check_resident_ring_budget()
         // One-frame slots exhaust the memory budget before the two-second
         // duration target. Include actual page-rounded metadata in that bound.
         auto ring = make_ring(path, {}, 1, audio::int16_le);
-        expect("budget-limited sample pages locked", static_cast<int>(ring.pages_locked()), 1);
-        expect("budget-limited metadata pages locked", static_cast<int>(ring.metadata_pages_locked()), 1);
-        expect("all ring pages fit sixteen MiB", static_cast<int>(ring.committed_size() <= 16 * 1024 * 1024), 1);
+        expect_true("budget-limited sample pages locked", ring.pages_locked());
+        expect_true("budget-limited metadata pages locked", ring.metadata_pages_locked());
+        expect_true("all ring pages fit sixteen MiB", ring.committed_size() <= 16 * 1024 * 1024);
         expect("resident ring accounting matches quota", minimum_working_set(), before + ring.committed_size());
     }
     expect("resident ring returns all page quota", minimum_working_set(), before);
@@ -706,31 +664,27 @@ void check_prefetch()
     check_sequence(path, block);
     check_sequence(path, 96);
     check_sequence(path, 47);
-    DWORD data{};
+    std::uint64_t data{};
     {
         // Stop without consuming anything, with a full ring and unread input.
         auto ring = make_ring(path, {}, block, audio::int16_le);
-        data = static_cast<DWORD>(ring.info().data_offset);
+        data = ring.info().data_offset;
     }
 
-    auto lock = open_lock_handle(path);
+    const auto lock = open_read_handle(path);
     // Lock the second block in an otherwise contiguous initial batch.
-    constexpr DWORD width = 96;
-    const DWORD initial = data + width * 4;
-    if (!LockFile(lock.get(), initial, 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock prefill frame");
-    }
+    constexpr std::uint64_t width = 96;
+    const auto initial = data + width * 4;
+    lock_file_bytes(lock.get(), initial, 4);
     expect_locked_read([&] { auto ring = make_ring(path, {}, width, audio::int16_le); });
-    const DWORD refill = data + static_cast<DWORD>(2 * block * 4);
-    if (!UnlockFile(lock.get(), initial, 0, 4, 0) || !LockFile(lock.get(), refill, 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock first refill frame");
-    }
+    const auto refill = data + 2 * block * 4;
+    unlock_file_bytes(lock.get(), initial, 4);
+    lock_file_bytes(lock.get(), refill, 4);
     expect_refill_failure(path, block, 2);
     // Three fully readable blocks precede the bad block after the first wrap.
-    constexpr DWORD before_fault = (2 * 44100 + width - 1) / width + 3;
-    if (!UnlockFile(lock.get(), refill, 0, 4, 0) || !LockFile(lock.get(), data + before_fault * width * 4, 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock batched refill frame");
-    }
+    constexpr std::size_t before_fault = (2 * 44100 + width - 1) / width + 3;
+    unlock_file_bytes(lock.get(), refill, 4);
+    lock_file_bytes(lock.get(), data + before_fault * width * 4, 4);
     expect_refill_failure(path, width, before_fault);
 }
 
@@ -876,7 +830,7 @@ void check_streaming_producer_parks_until_stop()
         ERROR_SHARING_VIOLATION);
     ring.stop();
     expect("stop ends the parked producer thread", WaitForSingleObject(producer.get(), 0), WAIT_OBJECT_0);
-    expect("parked producer completed without read failure", static_cast<int>(ring.read_failed()), 0);
+    expect_true("parked producer completed without read failure", !ring.read_failed());
     expect("stop releases the last WAV", probe_file_access(next, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
 }
 
@@ -897,12 +851,8 @@ void check_producer_wakes_at_threshold(std::optional<std::size_t> wakes_per_ring
     expect_true("pops precede the wake threshold", wake_interval >= 2);
     TempFile file;
     const auto* path = file.write(wave({pcm16(2, 44100), pcm16_ramp(2, total)}));
-    auto lock = open_lock_handle(path);
     // Priming reads end exactly before this frame.
-    const auto refill = static_cast<DWORD>(media::WavReader(path).info().data_offset + layout.capacity * width * 4);
-    if (!LockFile(lock.get(), refill, 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock first refill frame");
-    }
+    const auto lock = lock_wav_frame(path, layout.capacity * width);
     core::UniqueHandle producer;
     DWORD producer_id{};
     const auto prepare = [&] {
@@ -923,7 +873,7 @@ void check_producer_wakes_at_threshold(std::optional<std::size_t> wakes_per_ring
             // An earlier wake would have let the producer read the locked frame and end.
             expect("the producer waits through the pops before the threshold",
                 WaitForSingleObject(producer.get(), 200), WAIT_TIMEOUT);
-            expect("no refill before the threshold", static_cast<int>(ring.read_failed()), 0);
+            expect_true("no refill before the threshold", !ring.read_failed());
         }
         const auto result = ring.consumer().pop(left.data(), right.data());
         expect("block up to the threshold", result.status, stream::BlockStatus::ready);
@@ -933,17 +883,9 @@ void check_producer_wakes_at_threshold(std::optional<std::size_t> wakes_per_ring
     expect("the threshold pop wakes the producer, whose refill fails and ends it",
         WaitForSingleObject(producer.get(), static_cast<DWORD>(hang_budget(std::chrono::seconds(5)).count())),
         WAIT_OBJECT_0);
-    expect("the woken producer's refill failed", static_cast<int>(ring.read_failed()), 1);
+    expect_true("the woken producer's refill failed", ring.read_failed());
     ring.stop();
-    const auto cause = ring.read_error();
-    expect_true("the refill keeps its failure cause", static_cast<bool>(cause));
-    try {
-        std::rethrow_exception(cause);
-    } catch (const std::system_error& error) {
-        expect_true("the refill failure is ReadFile's lock violation",
-            error.code() == std::error_code(ERROR_LOCK_VIOLATION, std::system_category()) &&
-            std::string_view(error.what()).starts_with("ReadFile"));
-    }
+    expect_read_file_lock_error(ring.read_error());
 }
 
 void check_reader_thread_hints()
@@ -1110,19 +1052,8 @@ void check_retained_position()
         constexpr std::size_t width = 48000;
         auto ring = make_ring(retained.reopen(), {}, width, audio::int16_le, first);
         expect("retained original total frames", ring.info().frame_count, total);
-        std::vector<std::uint16_t> left(width), right(width);
-        for (auto start = first; start < total; start += width) {
-            const auto result = await_block(ring, left.data(), right.data());
-            const auto count = std::min(width, total - start);
-            expect("retained position block status", static_cast<int>(result.status),
-                static_cast<int>(start + count == total ? stream::BlockStatus::last : stream::BlockStatus::ready));
-            expect("retained position valid frames", result.valid_frames, count);
-            for (std::size_t i = 0; i < width; ++i) {
-                expect("retained position left", left[i], i < count ? static_cast<std::uint16_t>(start + i) : 0);
-                expect("retained position right", right[i], i < count ? static_cast<std::uint16_t>(~(start + i)) : 0);
-            }
-        }
-        expect("retained handle remains unread", static_cast<int>(retained.at_start()), 1);
+        check_pcm16_ring_blocks(ring, width, first, total);
+        expect_true("retained handle remains unread", retained.at_start());
         expect("retained file protected after initial read", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SHARING_VIOLATION);
     }
     expect_throw<std::out_of_range>("empty resumed prefetch", [&] {
@@ -1140,44 +1071,26 @@ void check_stopped_producer_failure()
     const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 3 * width + 1)}));
     {
         auto ring = make_ring(path, {}, width, audio::int16_le);
-        ring.stop();
-        ring.stop();
-        expect("stopped healthy producer", static_cast<int>(ring.read_failed()), 0);
+        expect_stopped_ring_revoked(ring, path);
         expect_true("stopped healthy producer has no failure cause", !ring.read_error());
-        std::vector<std::uint16_t> left(width), right(width);
-        expect("pop after stop finds no block", static_cast<int>(ring.consumer().pop(left.data(), right.data()).status),
-            static_cast<int>(stream::BlockStatus::empty));
-        expect("stopped producer released reader", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
     }
 
-    auto lock = open_lock_handle(path);
-    const auto offset = static_cast<DWORD>(media::WavReader(path).info().data_offset + 2 * width * 4);
-    if (!LockFile(lock.get(), offset, 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock pause refill frame");
-    }
+    auto lock = lock_wav_frame(path, 2 * width);
     auto ring = make_ring(path, {}, width, audio::int16_le);
     std::vector<std::uint16_t> left(width), right(width);
-    expect("initial producer has not failed", static_cast<int>(ring.read_failed()), 0);
-    expect("consume first block to wake producer", static_cast<int>(ring.consumer().pop(left.data(), right.data()).status),
-        static_cast<int>(stream::BlockStatus::ready));
+    expect_true("initial producer has not failed", !ring.read_failed());
+    expect("consume first block to wake producer", ring.consumer().pop(left.data(), right.data()).status,
+        stream::BlockStatus::ready);
     const auto deadline = std::chrono::steady_clock::now() + hang_budget(std::chrono::seconds(5));
     while (!ring.read_failed() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::yield();
     }
-    expect("non-consuming producer failure observation", static_cast<int>(ring.read_failed()), 1);
+    expect_true("non-consuming producer failure observation", ring.read_failed());
     ring.stop();
     ring.stop();
-    expect("joined producer retains failure", static_cast<int>(ring.read_failed()), 1);
+    expect_true("joined producer retains failure", ring.read_failed());
     // The cause outlives priming: the refill's own ReadFile error.
-    const auto cause = ring.read_error();
-    expect_true("joined producer keeps its failure cause", static_cast<bool>(cause));
-    try {
-        std::rethrow_exception(cause);
-    } catch (const std::system_error& error) {
-        expect_true("producer failure is ReadFile's lock violation",
-            error.code() == std::error_code(ERROR_LOCK_VIOLATION, std::system_category()) &&
-            std::string_view(error.what()).starts_with("ReadFile"));
-    }
+    expect_read_file_lock_error(ring.read_error());
     lock.reset();
     expect("failed producer released reader", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
 }
@@ -1220,25 +1133,11 @@ void check_stopped_buffered_run()
             TempFile file;
             const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, count)}));
             auto ring = make_ring(path, {}, 4, audio::int16_le);
-            std::array<std::uint16_t, 4> left{}, right{};
             if (consume_first) {
+                std::array<std::uint16_t, 4> left{}, right{};
                 (void)ring.consumer().pop(left.data(), right.data());
             }
-            ring.stop();
-            ring.stop();
-            left.fill(0x1234);
-            right.fill(0xabcd);
-            const auto result = ring.consumer().pop(left.data(), right.data());
-            expect("stopped buffered run has no block", static_cast<int>(result.status),
-                static_cast<int>(stream::BlockStatus::empty));
-            expect("stopped buffered run has no frames", result.valid_frames, 0);
-            for (const auto value : left) {
-                expect("stop leaves left destination untouched", value, 0x1234);
-            }
-            for (const auto value : right) {
-                expect("stop leaves right destination untouched", value, 0xabcd);
-            }
-            expect("stopped buffered run released reader", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SUCCESS);
+            expect_stopped_ring_revoked(ring, path);
         }
     }
 }
@@ -1250,29 +1149,25 @@ void check_single_slot()
     // A one-frame file still needs a fully padded output at the maximum width
     // for which two stereo blocks and metadata fit in the 16 MiB budget. A tiny
     // probe has one page of samples, exposing the exact metadata commitment.
-    SYSTEM_INFO system{};
-    GetSystemInfo(&system);
     const auto metadata_bytes = [&] {
         const auto probe = make_ring(path, {}, 1, audio::int16_le);
-        return probe.committed_size() - system.dwPageSize;
+        return probe.committed_size() - core::page_size();
     }();
     const std::size_t width = (16 * 1024 * 1024 - metadata_bytes) / (2 * 2 * sizeof(std::uint16_t));
     auto ring = make_ring(path, {}, width, audio::int16_le);
     std::vector<std::uint16_t> left(width, 1), right(width, 2);
     const auto last = ring.consumer().pop(left.data(), right.data());
-    expect("single slot status", static_cast<int>(last.status), static_cast<int>(stream::BlockStatus::last));
+    expect("single slot status", last.status, stream::BlockStatus::last);
     expect("single slot valid frames", last.valid_frames, 1);
     expect("single slot left", left.front(), 0x3456);
     expect("single slot right", right.front(), 0xfedc);
     expect("single slot left padding", std::count(left.begin() + 1, left.end(), 0), width - 1);
     expect("single slot right padding", std::count(right.begin() + 1, right.end(), 0), width - 1);
     const auto after = ring.consumer().pop(left.data(), right.data());
-    expect("empty after single slot", static_cast<int>(after.status), static_cast<int>(stream::BlockStatus::empty));
-    try {
+    expect("empty after single slot", after.status, stream::BlockStatus::empty);
+    expect_throw<std::invalid_argument>("block width beyond the two-block memory budget", [&] {
         auto too_wide = make_ring(path, {}, width + 1, audio::int16_le);
-        throw std::runtime_error("accepted a block width beyond the two-block memory budget");
-    } catch (const std::invalid_argument&) {
-    }
+    });
     constexpr std::size_t packed_limit = (16 * 1024 * 1024) / (4 * 3);
     expect_throw<std::invalid_argument>("24-bit block over the two-block budget", [&] {
         auto too_wide = make_ring(path, {}, packed_limit + 1, audio::int24_le);

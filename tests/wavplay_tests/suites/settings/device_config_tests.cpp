@@ -1,6 +1,7 @@
 #include "suites/suites.h"
 #include "wavplay/settings/device_config.h"
 #include "wavplay/core/win32.h"
+#include "framework/supervisor.h"
 #include "framework/test_suite.h"
 #include "fixtures/wav_builder.h"
 
@@ -31,16 +32,9 @@ std::string configuration(std::string_view values)
     return std::string(section) + std::string(values);
 }
 
-Bytes bytes(std::string_view text)
-{
-    return Bytes(text.begin(), text.end());
-}
-
 std::string file_contents(const wchar_t* path)
 {
-    const auto raw = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (raw == INVALID_HANDLE_VALUE) { wavplay::core::throw_last_error("read settings fixture"); }
-    const wavplay::core::UniqueHandle file(raw);
+    const auto file = open_read_handle(path);
     LARGE_INTEGER size{};
     if (!GetFileSizeEx(file.get(), &size)) { wavplay::core::throw_last_error("measure settings fixture"); }
     expect_true("settings fixture is bounded", size.QuadPart >= 0 &&
@@ -153,17 +147,16 @@ void test_strict_utf8_decoding()
 void test_loader()
 {
     TempFile file;
-    const auto path = file.write(bytes(configuration("BufferSize=512\nStartSilence=0\n")));
+    const auto path = file.write_text(configuration("BufferSize=512\nStartSilence=0\n"));
     const auto parsed = load_application_config(path, device).device;
     expect("loader returns configured frames", parsed.buffer_frames.value(), 512);
     expect("loader returns configured silence", parsed.start_silence.value().count(), 0);
     expect("read handle released", probe_file_access(path, GENERIC_WRITE), ERROR_SUCCESS);
-    file.write(bytes(configuration("BufferSize=-1")));
+    file.write_text(configuration("BufferSize=-1"));
     expect_throw<std::invalid_argument>("invalid file is refused", [&] { (void)load_application_config(path, device); });
     expect("read handle released on parser failure", probe_file_access(path, GENERIC_WRITE), ERROR_SUCCESS);
     {
-        const wavplay::core::UniqueHandle locked(CreateFileW(path, GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr));
-        expect_true("test acquired an exclusive file handle", locked.get() != INVALID_HANDLE_VALUE);
+        const auto locked = open_read_handle(path, 0);
         expect_throw<std::system_error>("read failure never silently selects defaults", [&] {
             (void)load_application_config(path, device);
         });
@@ -190,7 +183,7 @@ void test_thread_error_mode_restored()
     const auto missing_parent = missing + L"\\settings.ini";
     for (const DWORD mode : {DWORD{0}, DWORD{SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX}, DWORD{SEM_FAILCRITICALERRORS}}) {
         if (!SetThreadErrorMode(mode, nullptr)) { wavplay::core::throw_last_error("SetThreadErrorMode(settings test)"); }
-        file.write(bytes("[General]\nSelectedDevice=\n"));
+        file.write_text("[General]\nSelectedDevice=\n");
         (void)load_application_config(path);
         expect("successful settings read restores the mode", GetThreadErrorMode(), mode);
         (void)load_application_config(missing.c_str());
@@ -201,9 +194,7 @@ void test_thread_error_mode_restored()
         save_window_config(path, placement);
         expect("unchanged settings restore the mode", GetThreadErrorMode(), mode);
         {
-            const auto raw = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-            if (raw == INVALID_HANDLE_VALUE) { wavplay::core::throw_last_error("protect settings mode fixture"); }
-            const wavplay::core::UniqueHandle protection(raw);
+            const auto protection = open_read_handle(path);
             expect_throw<std::system_error>("replacement fails while protected", [&] {
                 save_window_config(path, {30, 40, 900, 700, true});
             });
@@ -212,9 +203,7 @@ void test_thread_error_mode_restored()
             expect_no_temporary(path);
         }
         {
-            const auto raw = CreateFileW(path, GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-            if (raw == INVALID_HANDLE_VALUE) { wavplay::core::throw_last_error("lock settings mode fixture"); }
-            const wavplay::core::UniqueHandle protection(raw);
+            const auto protection = open_read_handle(path, 0);
             expect_throw<std::system_error>("settings read fails while locked", [&] { (void)load_application_config(path); });
             expect("failed settings read restores the mode", GetThreadErrorMode(), mode);
             expect_throw<std::system_error>("save reread fails while locked", [&] { save_window_config(path, placement); });
@@ -224,7 +213,7 @@ void test_thread_error_mode_restored()
             save_window_config(missing_parent.c_str(), placement);
         });
         expect("temporary creation failure restores the mode", GetThreadErrorMode(), mode);
-        file.write(bytes("[Window]\nWidth=0\n"));
+        file.write_text("[Window]\nWidth=0\n");
         expect_throw<std::invalid_argument>("invalid settings load is refused", [&] { (void)load_application_config(path); });
         expect("settings parse failure restores the mode", GetThreadErrorMode(), mode);
         expect_throw<std::invalid_argument>("invalid settings save is refused", [&] { save_window_config(path, placement); });
@@ -344,7 +333,7 @@ void test_save_preserves_manual_configuration()
         "[Window] ; geometry\r\n x \t= -1920 ; old position\r\nY = 50 # top\r\nWidth=800\r\nHeight=600\r\n"
         "KeepWindowKey=yes\r\n[Future]\r\nOpaqueText";
     TempFile file;
-    const auto path = file.write(bytes(original));
+    const auto path = file.write_text(original);
     const WindowPlacement moved{-100, 120, 900, 700, true};
     save_window_config(path, moved);
     auto expected = original;
@@ -367,16 +356,14 @@ void test_save_preserves_manual_configuration()
     expect("manual buffer survives", loaded.device.buffer_frames.value(), 512);
     expect("manual silence survives", loaded.device.start_silence.value().count(), 75);
     {
-        const auto raw = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (raw == INVALID_HANDLE_VALUE) { wavplay::core::throw_last_error("protect unchanged settings fixture"); }
-        const wavplay::core::UniqueHandle protection(raw); // Denies replacement, but permits the reread.
+        const auto protection = open_read_handle(path); // Denies replacement, but permits the reread.
         save_window_config(path, moved);
         expect_true("unchanged geometry performs no replacement", file_contents(path) == expected);
     }
     // Simulate a hand edit completed after startup. The next save must merge it,
     // never write the stale values loaded by that application instance.
     replace_value("BufferSize=512", "BufferSize=256");
-    file.write(bytes(expected));
+    file.write_text(expected);
     save_window_config(path, {0, 0, 950, 720, false});
     expect("latest hand-edited buffer survives save", load_application_config(path).device.buffer_frames.value(), 256);
     expect_no_temporary(path);
@@ -395,9 +382,7 @@ void test_save_missing_and_failures()
     expect_true("new settings provide the manual selection key", file_contents(path).find("SelectedDevice=\n") != std::string::npos);
     const auto original = file_contents(path);
     {
-        const auto raw = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (raw == INVALID_HANDLE_VALUE) { wavplay::core::throw_last_error("protect settings replacement fixture"); }
-        const wavplay::core::UniqueHandle protection(raw);
+        const auto protection = open_read_handle(path);
         expect_throw<std::system_error>("failed atomic replacement is reported", [&] {
             save_window_config(path, {30, 40, 900, 700, true});
         });
@@ -405,9 +390,7 @@ void test_save_missing_and_failures()
         expect_no_temporary(path);
     }
     {
-        const auto raw = CreateFileW(path, GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr);
-        if (raw == INVALID_HANDLE_VALUE) { wavplay::core::throw_last_error("lock settings read fixture"); }
-        const wavplay::core::UniqueHandle protection(raw);
+        const auto protection = open_read_handle(path, 0);
         expect_throw<std::system_error>("unreadable settings are never overwritten", [&] { save_window_config(path, placement); });
     }
     expect_true("failed reread keeps original bytes", file_contents(path) == original);
@@ -430,14 +413,14 @@ void test_save_missing_and_failures()
     }
     for (const auto& invalid : {std::string("\xff"), std::string("[General]\nSelectedDevice=invalid"),
         std::string("[Window]\nWidth=0"), std::string("[Unclosed"), std::string(wavplay::settings::max_config_bytes, ' ')}) {
-        file.write(bytes(invalid));
+        file.write_text(invalid);
         expect_throw<std::invalid_argument>("save refuses malformed input and output beyond the size bound", [&] {
             save_window_config(path, placement);
         });
         expect_true("refused save retains every original byte", file_contents(path) == invalid);
         expect_no_temporary(path);
     }
-    file.write(bytes(original));
+    file.write_text(original);
     for (const WindowPlacement& invalid : {WindowPlacement{0, 0, 0, 600}, WindowPlacement{0, 0, 800, -1},
         WindowPlacement{(std::numeric_limits<int>::max)(), 0, 1, 600}}) {
         expect_throw<std::invalid_argument>("invalid caller geometry cannot overwrite valid settings", [&] {
@@ -461,14 +444,14 @@ void test_save_blank_and_unassigned_window_values()
     for (const auto& invalid : {std::string("[Window]\nX\nY=0\nWidth=800\nHeight=600\n"),
         std::string("[Window]\nX= ; blank\nY=0\nWidth=800\nHeight=600\n"),
         std::string("[Window]\nX=0\nY=0\nWidth=800\nHeight= \t\r\n")}) {
-        file.write(bytes(invalid));
+        file.write_text(invalid);
         expect_throw<std::invalid_argument>("save refuses an unassigned or blank Window value", [&] {
             save_window_config(path, placement);
         });
         expect_true("a refused save keeps every byte", file_contents(path) == invalid);
         expect_no_temporary(path);
     }
-    file.write(bytes("[Window]\nBare ; unassigned\nBlank= \t\nX=0\nY=0\nWidth=800\nHeight=600\nEnd="));
+    file.write_text("[Window]\nBare ; unassigned\nBlank= \t\nX=0\nY=0\nWidth=800\nHeight=600\nEnd=");
     save_window_config(path, placement);
     expect_true("unassigned and blank unknown Window keys survive a save", file_contents(path) ==
         "[Window]\nBare ; unassigned\nBlank= \t\nX=10\nY=20\nWidth=800\nHeight=600\nEnd=\n[Window]\nMaximized=0\n");
@@ -479,11 +462,8 @@ void test_save_blank_and_unassigned_window_values()
 // out\x64\<configuration>\, three directories below the file.
 std::filesystem::path example_settings_path()
 {
-    std::wstring module(32768, L'\0');
-    const auto length = GetModuleFileNameW(nullptr, module.data(), static_cast<DWORD>(module.size()));
-    if (!length || length >= module.size()) { wavplay::core::throw_last_error("GetModuleFileNameW(settings example)"); }
-    module.resize(length);
-    return std::filesystem::path(module).parent_path().parent_path().parent_path().parent_path() / L"settings.example.ini";
+    return std::filesystem::path(own_executable_path()).parent_path().parent_path().parent_path().parent_path() /
+        L"settings.example.ini";
 }
 
 // The example as shipped parses to no device and no window. With its commented

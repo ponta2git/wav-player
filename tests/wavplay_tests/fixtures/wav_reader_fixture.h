@@ -130,9 +130,4 @@ inline void set_rf64_u64(Bytes& bytes, std::size_t offset, std::uint64_t value)
     std::ranges::copy(le64(value), bytes.begin() + static_cast<std::ptrdiff_t>(offset));
 }
 
-inline void lock_rf64_bytes(HANDLE handle, std::uint64_t offset, std::uint64_t count)
-{
-    lock_file_bytes(handle, offset, count);
-}
-
 } // namespace wavplay_test

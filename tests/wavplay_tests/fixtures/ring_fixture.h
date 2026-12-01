@@ -73,12 +73,12 @@ inline wavplay::core::UniqueHandle open_lock_handle(const wchar_t* path)
     return open_read_handle(path);
 }
 
-// Locks `count` bytes starting `frame_bytes` into a WAV file's data chunk.
-inline wavplay::core::UniqueHandle lock_wav_frame(const wchar_t* path, std::uint64_t frame_bytes,
+// Locks `count` bytes starting at `frame_index` inside a WAV file's data chunk.
+inline wavplay::core::UniqueHandle lock_wav_frame(const wchar_t* path, std::uint64_t frame_index,
     std::uint64_t count = 4, DWORD share = FILE_SHARE_READ)
 {
-    const auto offset = wavplay::media::WavReader(path).info().data_offset + frame_bytes;
-    return lock_file_range(path, offset, count, share);
+    const auto info = wavplay::media::WavReader(path).info();
+    return lock_file_range(path, info.data_offset + frame_index * info.format.frame_bytes(), count, share);
 }
 
 } // namespace wavplay_test

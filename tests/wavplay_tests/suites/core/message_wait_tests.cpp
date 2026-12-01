@@ -110,6 +110,17 @@ private:
     HWND window_{};
 };
 
+void expect_quit_message(WPARAM code, bool verify_cleared = false)
+{
+    expect_true("WM_QUIT stays pending", wavplay::core::quit_pending());
+    MSG message{};
+    expect("WM_QUIT preserved", PeekMessageW(&message, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE), TRUE);
+    expect("exit code preserved", message.wParam, code);
+    if (verify_cleared) {
+        expect_true("no WM_QUIT left", !wavplay::core::quit_pending());
+    }
+}
+
 void test_deadline_despite_message_traffic()
 {
     const SingleThreadedApartment apartment;
@@ -119,7 +130,7 @@ void test_deadline_despite_message_traffic()
     const auto deadline = std::chrono::steady_clock::now() + 150ms;
     expect("wait with pending messages", wavplay::core::wait_for_event_until(event.get(), deadline),
         WaitResult::timed_out);
-    expect("deadline met despite message traffic", static_cast<int>(std::chrono::steady_clock::now() >= deadline), 1);
+    expect_true("deadline met despite message traffic", std::chrono::steady_clock::now() >= deadline);
 }
 
 void test_expired_deadline_wins()
@@ -172,7 +183,7 @@ void test_bounded_message_batch()
     for (unsigned i = 0; i < wavplay::core::message_batch_limit + extra; ++i) {
         expect("thread message queued", PostThreadMessageW(GetCurrentThreadId(), WM_APP, i, 0), TRUE);
     }
-    expect("batch completes without WM_QUIT", static_cast<int>(wavplay::core::pump_messages()), 1);
+    expect_true("batch completes without WM_QUIT", wavplay::core::pump_messages());
     unsigned remaining{};
     MSG message{};
     while (PeekMessageW(&message, nullptr, WM_APP, WM_APP, PM_REMOVE)) {
@@ -188,12 +199,9 @@ void test_quit_interrupts_wait()
     const ThreadTimer quit(post_quit);
     expect("WM_QUIT interrupts the wait",
         wavplay::core::wait_for_event_until(event.get(), std::chrono::steady_clock::now() + 5s), WaitResult::quit);
-    expect("WM_QUIT stays pending for the outer loop", static_cast<int>(wavplay::core::quit_pending()), 1);
-    expect("a batch stops at the pending WM_QUIT", static_cast<int>(wavplay::core::pump_messages()), 0);
-    MSG message{};
-    expect("WM_QUIT preserved", PeekMessageW(&message, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE), TRUE);
-    expect("exit code preserved", message.wParam, 37);
-    expect("no WM_QUIT left", static_cast<int>(wavplay::core::quit_pending()), 0);
+    expect_true("WM_QUIT stays pending for the outer loop", wavplay::core::quit_pending());
+    expect_true("a batch stops at the pending WM_QUIT", !wavplay::core::pump_messages());
+    expect_quit_message(37, true);
 }
 
 void test_quit_behind_full_batch_outlives_deadline()
@@ -217,22 +225,25 @@ void test_quit_behind_full_batch_outlives_deadline()
     expect("a postponed WM_QUIT is reported at the deadline",
         wavplay::core::wait_for_event_until(event.get(), std::chrono::steady_clock::now() + 5ms), WaitResult::quit);
     expect_true("at most one bounded batch was dispatched", dispatched_probes <= wavplay::core::message_batch_limit);
-    expect("WM_QUIT stays pending for the outer loop", static_cast<int>(wavplay::core::quit_pending()), 1);
-    MSG message{};
-    expect("WM_QUIT preserved", PeekMessageW(&message, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE), TRUE);
-    expect("exit code preserved", message.wParam, 43);
+    expect_quit_message(43);
 }
 
-void test_consumed_event_survives_quit()
+// Two auto-reset events, both unset.
+struct EventPair {
+    wavplay::core::UniqueHandle first{wavplay::core::create_event()}, second{wavplay::core::create_event()};
+    HANDLE handles[2]{first.get(), second.get()};
+};
+
+// While this thread blocks in the wait, SetEvent satisfies the wait and resets
+// the auto-reset event at once; WM_QUIT must then reach the same wake's message
+// batch. (With both pending before the call, MsgWait may report the input first
+// and leave the event set.) Both threads share one logical processor and the
+// signaller runs at a higher priority, so this thread, readied by SetEvent,
+// cannot resume before the quit is posted.
+void check_consumed_event_survives_quit(bool two_events, WPARAM quit_code)
 {
     const SingleThreadedApartment apartment;
     const DWORD self = GetCurrentThreadId();
-    // While this thread blocks in the wait, SetEvent satisfies the wait and
-    // resets the auto-reset event at once; WM_QUIT must then reach the same
-    // wake's message batch. (With both pending before the call, MsgWait may
-    // report the input first and leave the event set.) Both threads share one logical
-    // processor and the signaller runs at a higher priority, so this thread,
-    // readied by SetEvent, cannot resume before the quit is posted.
     const DWORD_PTR processor = DWORD_PTR{1} << (GetCurrentProcessorNumber() % (8 * sizeof(DWORD_PTR)));
     const DWORD_PTR previous = SetThreadAffinityMask(GetCurrentThread(), processor);
     if (!previous) {
@@ -243,38 +254,40 @@ void test_consumed_event_survives_quit()
         ~RestoreAffinity() { SetThreadAffinityMask(GetCurrentThread(), mask); }
     } restore{previous};
     for (int round = 0; round < 5; ++round) {
-        const auto event = wavplay::core::create_event();
-        std::jthread signaller([&event, self, processor] {
+        const EventPair events;
+        const HANDLE target = two_events ? events.handles[1] : events.handles[0];
+        std::jthread signaller([target, self, processor, quit_code] {
             SetThreadAffinityMask(GetCurrentThread(), processor);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
             std::this_thread::sleep_for(50ms);
-            SetEvent(event.get());
-            PostThreadMessageW(self, WM_QUIT, 41, 0);
+            SetEvent(target);
+            PostThreadMessageW(self, WM_QUIT, quit_code, 0);
         });
-        const auto wake = wavplay::core::wait_for_event_until(event.get(),
-            std::chrono::steady_clock::now() + hang_budget(5s));
+        const auto later = [] { return std::chrono::steady_clock::now() + hang_budget(5s); };
+        const auto wake = two_events
+            ? wavplay::core::wait_for_events_until(events.handles, later())
+            : wavplay::core::EventWait{wavplay::core::wait_for_event_until(target, later()), 0};
         signaller.join();
-        if (wake == WaitResult::signaled) {
+        if (wake.result == WaitResult::signaled) {
+            if (two_events) {
+                expect("the wake names the second event", wake.index, 1);
+            }
             // The quit missed this wake's batch; it wakes the next wait alone.
-            expect("the next wait reports the pending WM_QUIT", wavplay::core::wait_for_event_until(event.get(),
-                std::chrono::steady_clock::now() + hang_budget(5s)), WaitResult::quit);
+            const auto next = two_events
+                ? wavplay::core::wait_for_events_until(events.handles, later()).result
+                : wavplay::core::wait_for_event_until(target, later());
+            expect("the next wait reports the pending WM_QUIT", next, WaitResult::quit);
         } else {
             // WM_QUIT is reported at once, and the consumed signal is set again.
-            expect("WM_QUIT interrupts the wait", wake, WaitResult::quit);
-            expect("a signal not reported stays set", WaitForSingleObject(event.get(), 0), WAIT_OBJECT_0);
+            expect("WM_QUIT interrupts the wait", wake.result, WaitResult::quit);
+            expect("a signal not reported stays set", WaitForSingleObject(target, 0), WAIT_OBJECT_0);
+            if (two_events) {
+                expect("the first event is not set", WaitForSingleObject(events.handles[0], 0), WAIT_TIMEOUT);
+            }
         }
-        expect("WM_QUIT stays pending", static_cast<int>(wavplay::core::quit_pending()), 1);
-        MSG message{};
-        expect("WM_QUIT preserved", PeekMessageW(&message, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE), TRUE);
-        expect("exit code preserved", message.wParam, 41);
+        expect_quit_message(quit_code);
     }
 }
-
-// Two auto-reset events, both unset.
-struct EventPair {
-    wavplay::core::UniqueHandle first{wavplay::core::create_event()}, second{wavplay::core::create_event()};
-    HANDLE handles[2]{first.get(), second.get()};
-};
 
 void test_several_events()
 {
@@ -309,7 +322,7 @@ void test_several_events()
         const auto deadline = std::chrono::steady_clock::now() + 30ms;
         expect("unset events time out", wavplay::core::wait_for_events_until(events.handles, deadline).result,
             WaitResult::timed_out);
-        expect("the deadline was met", static_cast<int>(std::chrono::steady_clock::now() >= deadline), 1);
+        expect_true("the deadline was met", std::chrono::steady_clock::now() >= deadline);
 
         SetLastError(ERROR_SUCCESS);
         expect("a wait on no events fails", wavplay::core::wait_for_events_until({}, later()).result, WaitResult::failed);
@@ -338,52 +351,7 @@ void test_several_events_quit_at_expiry()
     expect("a pending WM_QUIT is reported at the deadline", wake.result, WaitResult::quit);
     expect("quit leaves the first event set", WaitForSingleObject(events.handles[0], 0), WAIT_OBJECT_0);
     expect("quit leaves the second event set", WaitForSingleObject(events.handles[1], 0), WAIT_OBJECT_0);
-    MSG message{};
-    expect("WM_QUIT preserved", PeekMessageW(&message, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE), TRUE);
-    expect("exit code preserved", message.wParam, 47);
-}
-
-void test_consumed_second_event_survives_quit()
-{
-    const SingleThreadedApartment apartment;
-    const DWORD self = GetCurrentThreadId();
-    // As in test_consumed_event_survives_quit, but the wake consumes the second
-    // of two events: the quit must set exactly that event again.
-    const DWORD_PTR processor = DWORD_PTR{1} << (GetCurrentProcessorNumber() % (8 * sizeof(DWORD_PTR)));
-    const DWORD_PTR previous = SetThreadAffinityMask(GetCurrentThread(), processor);
-    if (!previous) {
-        wavplay::core::throw_last_error("SetThreadAffinityMask");
-    }
-    struct RestoreAffinity {
-        DWORD_PTR mask;
-        ~RestoreAffinity() { SetThreadAffinityMask(GetCurrentThread(), mask); }
-    } restore{previous};
-    for (int round = 0; round < 5; ++round) {
-        const EventPair events;
-        std::jthread signaller([second = events.handles[1], self, processor] {
-            SetThreadAffinityMask(GetCurrentThread(), processor);
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-            std::this_thread::sleep_for(50ms);
-            SetEvent(second);
-            PostThreadMessageW(self, WM_QUIT, 53, 0);
-        });
-        const auto wake = wavplay::core::wait_for_events_until(events.handles,
-            std::chrono::steady_clock::now() + hang_budget(5s));
-        signaller.join();
-        if (wake.result == WaitResult::signaled) {
-            expect("the wake names the second event", wake.index, 1);
-            expect("the next wait reports the pending WM_QUIT", wavplay::core::wait_for_events_until(events.handles,
-                std::chrono::steady_clock::now() + hang_budget(5s)).result, WaitResult::quit);
-        } else {
-            expect("WM_QUIT interrupts the wait", wake.result, WaitResult::quit);
-            expect("the consumed second event is set again", WaitForSingleObject(events.handles[1], 0), WAIT_OBJECT_0);
-            expect("the first event is not set", WaitForSingleObject(events.handles[0], 0), WAIT_TIMEOUT);
-        }
-        expect("WM_QUIT stays pending", static_cast<int>(wavplay::core::quit_pending()), 1);
-        MSG message{};
-        expect("WM_QUIT preserved", PeekMessageW(&message, nullptr, WM_QUIT, WM_QUIT, PM_REMOVE), TRUE);
-        expect("exit code preserved", message.wParam, 53);
-    }
+    expect_quit_message(47);
 }
 
 } // namespace
@@ -399,10 +367,11 @@ int wavplay_test::run_message_wait_tests()
     suite.run_timed("WM_QUIT interrupts a wait and stays queued", test_quit_interrupts_wait);
     suite.run_timed("a WM_QUIT behind a full batch is reported at the deadline",
         test_quit_behind_full_batch_outlives_deadline);
-    suite.run_timed("a consumed event is not lost to a WM_QUIT in the same wake", test_consumed_event_survives_quit);
+    suite.run_timed("a consumed event is not lost to a WM_QUIT in the same wake",
+        [] { check_consumed_event_survives_quit(false, 41); });
     suite.run_timed("several events: consumed index, lowest index first, expiry", test_several_events);
     suite.run_timed("several events: a WM_QUIT queued before the deadline wins", test_several_events_quit_at_expiry);
     suite.run_timed("several events: a consumed second event is not lost to a WM_QUIT",
-        test_consumed_second_event_survives_quit);
+        [] { check_consumed_event_survives_quit(true, 53); });
     return suite.result("STA message wait");
 }
