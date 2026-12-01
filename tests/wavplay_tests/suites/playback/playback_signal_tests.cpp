@@ -4,7 +4,6 @@
 #include "wavplay/core/message_wait.h"
 #include "wavplay/playback/playback_signal.h"
 
-#include <windows.h>
 #include <xmmintrin.h>
 
 #include <bit>
@@ -12,7 +11,6 @@
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
-#include <string>
 
 // The lock-free request signal shared by the control thread and every ASIO
 // callback: generations, phases, the first stop reason and the expected clock.
@@ -41,7 +39,7 @@ void test_resume_signal()
     signal.finish(token, PlaybackResult::paused);
     const auto first_pause = signal.snapshot();
     token = signal.begin(0, first_pause);
-    expect("resume begins a new generation", static_cast<int>(PlaybackSignal::same_request(token, first_pause)), 0);
+    expect_true("resume begins a new generation", !PlaybackSignal::same_request(token, first_pause));
     signal.finish(token, PlaybackResult::paused);
     const auto checked_pause = signal.snapshot(); // play() has checked this value.
     signal.invalidate(checked_pause); // Fault arrives before the new request is armed.
@@ -92,14 +90,14 @@ void test_release_signal()
         const auto idle = signal.snapshot();
         signal.prepare_release(idle);
         const auto releasing = signal.snapshot();
-        expect("release preserves terminal result", static_cast<int>(signal.result()), static_cast<int>(terminal));
-        expect("release keeps faults in the same request", static_cast<int>(PlaybackSignal::same_request(releasing, idle)), 1);
+        expect("release preserves terminal result", signal.result(), terminal);
+        expect_true("release keeps faults in the same request", PlaybackSignal::same_request(releasing, idle));
         signal.rate_changed(releasing, 44100);
         expect("restoring the original clock is permitted", signal.snapshot(), releasing);
         signal.rate_changed(idle, 0); // A delayed old-phase clock report cannot undo the handoff.
         expect("old-phase clock report does not corrupt release", signal.snapshot(), releasing);
         signal.invalidate(idle, underrun);
-        expect("old-phase overload still faults final release", static_cast<int>(signal.result()), static_cast<int>(underrun));
+        expect("old-phase overload still faults final release", signal.result(), underrun);
         const auto fault = signal.snapshot();
         signal.prepare_release(idle);
         expect("release cannot erase an existing fault", signal.snapshot(), fault);
@@ -111,7 +109,7 @@ void test_release_signal()
         expect("old request cannot relax a new clock expectation", signal.snapshot(), next_idle);
         signal.prepare_release(next_idle);
         signal.rate_changed(signal.snapshot(), 0);
-        expect("clock loss during release remains a fault", static_cast<int>(signal.result()), static_cast<int>(driver_error));
+        expect("clock loss during release remains a fault", signal.result(), driver_error);
     }
 }
 
@@ -122,12 +120,11 @@ void test_late_faults_and_retry()
     const auto old = signal.begin(44100);
     signal.finish(old, PlaybackResult::completed);
     auto next = old;
-    expect("second segment armed", static_cast<int>(signal.advance_clock(next, 48000, PlaybackResult::completed)), 1);
+    expect_true("second segment armed", signal.advance_clock(next, 48000, PlaybackResult::completed));
     signal.finish(old, PlaybackResult::underrun);
     expect("late segment-local stop", signal.snapshot(), next);
     signal.invalidate(old, PlaybackResult::reinitialize_required);
-    expect("first-segment reset delivered to second segment", static_cast<int>(signal.result()),
-        static_cast<int>(PlaybackResult::reinitialize_required));
+    expect("first-segment reset delivered to second segment", signal.result(), PlaybackResult::reinitialize_required);
     const auto retry = signal.begin(48000);
     signal.invalidate(old, PlaybackResult::reinitialize_required);
     signal.invalidate(next, PlaybackResult::reinitialize_required);
@@ -143,8 +140,7 @@ void test_late_faults_and_retry()
     const auto raised = _mm_getcsr() & _MM_EXCEPT_INVALID;
     _mm_setcsr(saved);
     expect("invalid clock changed MXCSR", raised, 0);
-    expect("clock loss on current run", static_cast<int>(signal.result()),
-        static_cast<int>(PlaybackResult::driver_error));
+    expect("clock loss on current run", signal.result(), PlaybackResult::driver_error);
 }
 
 void test_clock_before_wav_rate_is_known()
@@ -154,8 +150,7 @@ void test_clock_before_wav_rate_is_known()
                             std::numeric_limits<double>::quiet_NaN()}) {
         signal.begin();
         signal.rate_changed(signal.snapshot(), rate);
-        expect("invalid clock during WAV open", static_cast<int>(signal.result()),
-            static_cast<int>(PlaybackResult::driver_error));
+        expect("invalid clock during WAV open", signal.result(), PlaybackResult::driver_error);
     }
     const auto retry = signal.begin();
     signal.rate_changed(signal.snapshot(), 44100);
@@ -165,21 +160,21 @@ void test_clock_before_wav_rate_is_known()
     // Both the stored expectation and the right to invalidate belong to its old phase.
     auto phase = retry;
     using enum PlaybackResult;
-    expect("original device clock", static_cast<int>(signal.advance_clock(phase, 48000, playing)), 1);
+    expect_true("original device clock", signal.advance_clock(phase, 48000, playing));
     const auto original = phase;
-    expect("first WAV clock", static_cast<int>(signal.advance_clock(phase, 44100, playing)), 1);
+    expect_true("first WAV clock", signal.advance_clock(phase, 44100, playing));
     signal.rate_changed(original, 48000);
     signal.rate_changed(original, 0);
     expect("late original clock reports after first switch", signal.snapshot(), phase);
-    expect("stale buffer switch belongs to old clock", static_cast<int>(signal.same_phase(original, phase)), 0);
+    expect_true("stale buffer switch belongs to old clock", !signal.same_phase(original, phase));
     const auto first = phase;
     signal.finish(phase, completed);
-    expect("stop callbacks belong to drained phase", static_cast<int>(signal.same_phase(signal.snapshot(), first)), 1);
-    expect("second WAV clock", static_cast<int>(signal.advance_clock(phase, 96000, completed)), 1);
+    expect_true("stop callbacks belong to drained phase", signal.same_phase(signal.snapshot(), first));
+    expect_true("second WAV clock", signal.advance_clock(phase, 96000, completed));
     signal.rate_changed(first, 44100);
     expect("late first WAV clock after second switch", signal.snapshot(), phase);
     signal.invalidate(original, reinitialize_required);
-    expect("device reset spans clock phases", static_cast<int>(signal.result()), static_cast<int>(reinitialize_required));
+    expect("device reset spans clock phases", signal.result(), reinitialize_required);
 }
 
 void test_reinitialization_priority()
@@ -271,21 +266,20 @@ void test_idle_fault()
     // A clean stop stays supervised between requests: only a later fault of the
     // same request is reported, never the release phase or a newer request.
     PlaybackSignal signal;
-    expect("no request is never a fault", static_cast<int>(signal.idle_fault(PlaybackSignal::no_request).has_value()), 0);
+    expect_true("no request is never a fault", !signal.idle_fault(PlaybackSignal::no_request).has_value());
     const auto token = signal.begin(48000);
-    expect("begin never returns the no-request value", static_cast<int>(token != PlaybackSignal::no_request), 1);
+    expect_true("begin never returns the no-request value", token != PlaybackSignal::no_request);
     signal.finish(token, PlaybackResult::paused);
     const auto idle = signal.snapshot();
-    expect("clean stop is not a fault", static_cast<int>(signal.idle_fault(idle).has_value()), 0);
+    expect_true("clean stop is not a fault", !signal.idle_fault(idle).has_value());
     signal.prepare_release(idle);
     signal.rate_changed(signal.snapshot(), 44100);
-    expect("release phase and restored clock are not faults", static_cast<int>(signal.idle_fault(idle).has_value()), 0);
+    expect_true("release phase and restored clock are not faults", !signal.idle_fault(idle).has_value());
     signal.invalidate(idle, PlaybackResult::underrun);
     const auto fault = signal.idle_fault(idle);
-    expect("overload after a clean stop is reported", static_cast<int>(fault.value_or(PlaybackResult::playing)),
-        static_cast<int>(PlaybackResult::underrun));
+    expect("overload after a clean stop is reported", fault.value_or(PlaybackResult::playing), PlaybackResult::underrun);
     (void)signal.begin(48000);
-    expect("a newer request hides the old one's fault", static_cast<int>(signal.idle_fault(idle).has_value()), 0);
+    expect_true("a newer request hides the old one's fault", !signal.idle_fault(idle).has_value());
 }
 
 } // namespace

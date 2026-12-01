@@ -19,11 +19,25 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
 
 using namespace wavplay_test;
+
+void expect_runtime_error_message(std::string_view label, std::string_view expected, auto&& operation)
+{
+    std::string actual;
+    try {
+        operation();
+    } catch (const std::runtime_error& error) {
+        actual = error.what();
+    }
+    if (actual != expected) {
+        fail(std::string(label) + ": expected \"" + std::string(expected) + "\", got \"" + actual + "\"");
+    }
+}
 
 void test_first_track_same_rate()
 {
@@ -32,12 +46,12 @@ void test_first_track_same_rate()
     RegisteredDriver driver;
     driver.ticks_after_start = {1};
     {
-        wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
+        MockSession session(driver);
         wavplay::playback::PlaybackDiagnostics report{};
         const auto result = wavplay::playback::play_tracks(session, wavplay::media::WavReader(path), {}, &report);
-        expect("first track at the current clock", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+        expect("first track at the current clock", result, wavplay::playback::PlaybackResult::completed);
         expect("single-file audition records its allocation", report.segments[0].value().buffer_frames, driver.width);
-        expect("single-file audition has no second allocation", static_cast<int>(report.segments[1].has_value()), 0);
+        expect_true("single-file audition has no second allocation", !report.segments[1].has_value());
         session.close();
     }
     expect("single run at the current clock", driver.starts, 1);
@@ -54,7 +68,7 @@ void test_idle_fault_at_request_handoff()
         for (const auto fault : {PlaybackResult::reinitialize_required, PlaybackResult::underrun}) {
             RegisteredDriver driver;
             {
-                wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation());
+                MockSession session(driver, {});
                 const RequestClaim claim;
                 wavplay::asio::DriverLease lease(session);
                 const std::atomic<bool> pause{}, stop{};
@@ -86,7 +100,7 @@ void test_playlist_refusals_require_progress()
     const auto* path = file.write(wave({pcm16(2, 48000), {"data", samples(1)}}));
     RegisteredDriver driver;
     {
-        wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation());
+        MockSession session(driver, {});
         const RequestClaim claim;
         wavplay::asio::DriverLease lease(session);
         const std::atomic<bool> pause{}, stop{};
@@ -108,11 +122,11 @@ void check_buffer_setup(const wavplay::playback::BufferSetup& setup, long width,
     ASIOSampleType type, long latency)
 {
     expect("width passed to createBuffers", setup.buffer_frames, width);
-    expect("clock confirmed after creation", static_cast<int>(setup.sample_rate == rate), 1);
+    expect_true("clock confirmed after creation", setup.sample_rate == rate);
     expect("active left output type", setup.output_types[0], type);
     expect("active right output type", setup.output_types[1], type);
     expect("raw driver output latency", setup.output_latency_frames, latency);
-    expect("prefetch ring locked in the working set", static_cast<int>(setup.ring_pages_locked), 1);
+    expect_true("prefetch ring locked in the working set", setup.ring_pages_locked);
     expect_true("prefetch metadata locked in the working set", setup.ring_metadata_pages_locked);
     expect_true("renderer locked in the working set", setup.renderer_pages_locked);
     expect_true("transport requests locked in the working set", setup.request_pages_locked);
@@ -142,8 +156,7 @@ void test_manual_buffer_size()
         driver.ticks_after_start = {1};
         wavplay::playback::PlaybackDiagnostics report{};
         {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(),
-                {.start_silence = no_start_silence, .buffer_frames = requested});
+            MockSession session(driver, {.start_silence = no_start_silence, .buffer_frames = requested});
             expect("manual-width playback completes", wavplay::playback::play_tracks(session, path, {}, &report),
                 wavplay::playback::PlaybackResult::completed);
             check_buffer_setup(report.segments[0].value(), actual, 48000, ASIOSTInt16LSB, actual);
@@ -167,8 +180,7 @@ void test_manual_buffer_rejections()
         driver.buffer_size = {4, 16, 8, 4};
         wavplay::playback::PlaybackDiagnostics report{};
         {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(),
-                {.start_silence = no_start_silence, .buffer_frames = requested});
+            MockSession session(driver, {.start_silence = no_start_silence, .buffer_frames = requested});
             expect_throw<std::invalid_argument>("unsupported manual width rejects playback", [&] {
                 (void)wavplay::playback::play_tracks(session, path, {}, &report);
             });
@@ -194,8 +206,7 @@ void test_manual_buffer_rejections()
     driver.buffer_size = {4, 16, 8, 4};
     wavplay::playback::PlaybackDiagnostics report{};
     {
-        wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(),
-            {.start_silence = no_start_silence, .buffer_frames = 12});
+        MockSession session(driver, {.start_silence = no_start_silence, .buffer_frames = 12});
         expect_throw<std::runtime_error>("driver can refuse a supported manual width", [&] {
             (void)wavplay::playback::play_tracks(session, path, {}, &report);
         });
@@ -228,8 +239,7 @@ void test_manual_buffer_rate_transition()
         };
         wavplay::playback::PlaybackDiagnostics report{};
         {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(),
-                {.start_silence = no_start_silence, .buffer_frames = 8});
+            MockSession session(driver, {.start_silence = no_start_silence, .buffer_frames = 8});
             const auto play = [&] { return wavplay::playback::play_tracks(session, at48, at44, &report); };
             if (refuse_second) {
                 expect_throw<std::invalid_argument>("new clock's range can reject the manual width", play);
@@ -268,8 +278,7 @@ void test_configured_output_pairs()
         driver.next_latency = 6;
         driver.ticks_after_start = {3, 4};
         {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(),
-                {.start_silence = no_start_silence, .output_pair = 3});
+            MockSession session(driver, {.start_silence = no_start_silence, .output_pair = 3});
             expect("configured physical outputs survive a different-rate reopen",
                 wavplay::playback::play_tracks(session, at48, at44), PlaybackResult::completed);
             expect("both rates allocate the configured pair", driver.created_outputs.size(), 2);
@@ -293,8 +302,7 @@ void test_configured_output_pairs()
         driver.first_output = 2;
         driver.buffer_fault = fault;
         {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(),
-                {.start_silence = no_start_silence, .output_pair = 3});
+            MockSession session(driver, {.start_silence = no_start_silence, .output_pair = 3});
             expect_throw<std::runtime_error>("missing or changed physical output pair is refused", [&] {
                 (void)wavplay::playback::play_tracks(session, at48);
             });
@@ -311,19 +319,11 @@ void test_configured_output_pairs()
         driver.outputs = outputs;
         driver.first_output = 2;
         driver.right_type = ASIOSTInt24LSB; // Differs from the 16-bit left output.
-        std::string reason;
-        {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(),
-                {.start_silence = no_start_silence, .output_pair = 3});
-            try {
+        expect_runtime_error_message("output pair refusal",
+            outputs == 4 ? refusal + ": ASIOSTInt16LSB/ASIOSTInt24LSB" : refusal, [&] {
+                MockSession session(driver, {.start_silence = no_start_silence, .output_pair = 3});
                 (void)wavplay::playback::play_tracks(session, at48);
-            } catch (const std::runtime_error& error) {
-                reason = error.what();
-            }
-        }
-        if (reason != (outputs == 4 ? refusal + ": ASIOSTInt16LSB/ASIOSTInt24LSB" : refusal)) {
-            throw std::runtime_error("Unexpected output pair refusal: " + reason);
-        }
+            });
         for (const auto channel : driver.queried_outputs) {
             expect_true("refusal queries only the configured pair", channel == 2 || channel == 3);
         }
@@ -348,19 +348,10 @@ void test_configured_output_pairs()
             driver.left_type = ASIOSTDSDInt8LSB1; // Refused after the left output alone.
             driver.right_info_result = ASE_HWMalfunction;
         }
-        std::string reason;
-        {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(),
-                {.start_silence = no_start_silence, .output_pair = 3});
-            try {
-                (void)wavplay::playback::play_tracks(session, at48);
-            } catch (const std::runtime_error& error) {
-                reason = error.what();
-            }
-        }
-        if (reason != refusal) {
-            throw std::runtime_error("Type annotation replaced the output pair refusal: " + reason);
-        }
+        expect_runtime_error_message("type annotation keeps output pair refusal", refusal, [&] {
+            MockSession session(driver, {.start_silence = no_start_silence, .output_pair = 3});
+            (void)wavplay::playback::play_tracks(session, at48);
+        });
         expect_true("refusal queried the right output", faulting ||
             std::count(driver.queried_outputs.begin(), driver.queried_outputs.end(), 3) == 1);
         expect("refused pair never allocates", driver.creates, 0);
@@ -369,7 +360,7 @@ void test_configured_output_pairs()
     RegisteredDriver driver;
     for (const long pair : {-1L, 0L, 2L, (std::numeric_limits<long>::max)()}) {
         expect_throw<std::invalid_argument>("invalid pair is refused before driver activation", [&] {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.output_pair = pair});
+            MockSession session(driver, {.output_pair = pair});
         });
     }
     expect("bad pair never opens a driver", driver.attempts, 0);
@@ -399,7 +390,7 @@ void test_buffer_setup_diagnostics()
             }
             if (call == latency || call == start) {
                 expect("setup published after getLatencies and before start",
-                    static_cast<int>(report.segments.at(driver.starts).has_value()), static_cast<int>(call == start));
+                    report.segments.at(driver.starts).has_value(), call == start);
             } else if (call == dispose && driver.sample_rate == 44100) {
                 // The stopped device can report different capabilities once its buffers go away.
                 driver.buffer_size = {544, 544, 544, 0};
@@ -407,10 +398,10 @@ void test_buffer_setup_diagnostics()
             }
         };
         {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
+            MockSession session(driver);
             const auto result = wavplay::playback::play_tracks(session, wavplay::media::WavReader(transition ? at48 : at44),
                 wavplay::media::WavReader(at44), &report);
-            expect("diagnosed playback completed", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+            expect("diagnosed playback completed", result, wavplay::playback::PlaybackResult::completed);
             for (const auto inquiry : {size, latency}) {
                 expect("one setup inquiry per segment", std::ranges::count(driver.calls, inquiry), driver.creates);
             }
@@ -420,7 +411,7 @@ void test_buffer_setup_diagnostics()
             session.close();
         }
         driver.check_closed();
-        expect("one record per created segment", static_cast<int>(report.segments[1].has_value()), static_cast<int>(transition));
+        expect("one record per created segment", report.segments[1].has_value(), transition);
         expect_true("new request discards capabilities from an earlier second segment",
             report.buffer_capabilities[1].has_value() == transition);
         if (transition) {
@@ -448,13 +439,12 @@ void test_buffer_setup_diagnostics_on_failure()
         };
         wavplay::playback::PlaybackDiagnostics report{};
         expect_throw<std::runtime_error>("fault preparing or starting the second segment", [&] {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
+            MockSession session(driver);
             (void)wavplay::playback::play_tracks(session, at48, at44, &report);
         });
         expect("allocated segments released", driver.disposals, 2);
-        expect("first validated setup survives a later failure", static_cast<int>(report.segments[0].has_value()), 1);
-        expect("second record only after complete validation", static_cast<int>(report.segments[1].has_value()),
-            static_cast<int>(fail_start));
+        expect_true("first validated setup survives a later failure", report.segments[0].has_value());
+        expect("second record only after complete validation", report.segments[1].has_value(), fail_start);
         expect_true("first capability record survives later failure", report.buffer_capabilities[0]->sample_rate == 48000);
         expect_true("second capability record survives allocation validation or start failure",
             report.buffer_capabilities[1]->sample_rate == 44100);
@@ -473,27 +463,27 @@ void test_first_track_rate_and_release()
     driver.next_latency = driver.next_width;
     driver.ticks_after_start = {1, 1};
     {
-        wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
-        const auto result = wavplay::playback::play_tracks(session, path);
-        expect("first track after changing the clock", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+        MockSession session(driver);
+        expect("first track after changing the clock", wavplay::playback::play_tracks(session, path),
+            wavplay::playback::PlaybackResult::completed);
         expect("clock held after playing", driver.set_rates.size(), 1);
-        expect("requested WAV clock", static_cast<int>(driver.set_rates.front() == 44100), 1);
+        expect_true("requested WAV clock", driver.set_rates.front() == 44100);
         const auto& run = driver.runs.at(0);
-        expect("actual playback clock", static_cast<int>(run.rate == 44100), 1);
+        expect_true("actual playback clock", run.rate == 44100);
         expect("new preferred width", run.width, driver.next_width);
         check_submitted_pcm(run.submitted, run.width, pcm, driver.next_width, 3);
         expect_call_order(driver, {rate, can_rate, set_rate, rate, create, start, stop, dispose});
         expect_call_order(driver, {set_rate, size, create});
         expect_call_order(driver, {set_rate, channel, channel, create});
         // Another user playback request must not replace the original clock.
-        const auto repeated = wavplay::playback::play_tracks(session, path);
-        expect("repeat at the changed clock", static_cast<int>(repeated), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+        expect("repeat at the changed clock", wavplay::playback::play_tracks(session, path),
+            wavplay::playback::PlaybackResult::completed);
         expect("clock held across playback requests", driver.set_rates.size(), 1);
         session.close();
         expect("device released by close", driver.releases, 1);
     }
     expect("set and restore calls", driver.set_rates.size(), 2);
-    expect("original 48 kHz restored", static_cast<int>(driver.sample_rate == 48000), 1);
+    expect_true("original 48 kHz restored", driver.sample_rate == 48000);
     expect_call_order(driver, {dispose, dispose, set_rate, rate});
     driver.check_closed();
 }
@@ -504,10 +494,9 @@ void test_first_track_rate_rejections()
     const auto* path = file.write(wave({pcm16(2, 44100), {"data", samples(1)}}));
     const auto check_rejection = [&](RegisteredDriver& driver, unsigned attempts) {
         driver.ticks_after_start = {1}; // Keep an unexpected start from blocking the test.
-        wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
-        const auto result = wavplay::playback::play_tracks(session, path);
-        expect("reason for refusing the first track", static_cast<int>(result),
-            static_cast<int>(wavplay::playback::PlaybackResult::first_rate_rejected));
+        MockSession session(driver);
+        expect("reason for refusing the first track", wavplay::playback::play_tracks(session, path),
+            wavplay::playback::PlaybackResult::first_rate_rejected);
         expect("settings before refusing the first track", driver.set_rates.size(), attempts);
         expect("buffer creations after clock rejection", driver.creates, 0);
         expect("starts after clock rejection", driver.starts, 0);
@@ -553,7 +542,7 @@ void test_clock_negotiation_preserves_mxcsr()
         RegisteredDriver driver;
         driver.sample_rate = std::bit_cast<double>(bits);
         driver.can_rate_result = ASE_NoClock;
-        wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation());
+        MockSession session(driver, {});
         const auto saved = _mm_getcsr();
         struct RestoreMxcsr {
             unsigned value;
@@ -593,12 +582,12 @@ void test_rate_restore_after_setup_failure()
     driver.buffer_fault = MockAsio::BufferFault::inactive_output;
     driver.ticks_after_start = {1};
     expect_throw<std::runtime_error>("invalid active output after clock setting", [&] {
-        wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
+        MockSession session(driver);
         (void)wavplay::playback::play_tracks(session, path);
     }); // Unwinding the device owner must restore even if playback never started.
     expect("starts after failed validation", driver.starts, 0);
     expect("released invalid buffers", driver.disposals, 1);
-    expect("clock after failed buffer setup", static_cast<int>(driver.sample_rate == 48000), 1);
+    expect_true("clock after failed buffer setup", driver.sample_rate == 48000);
     using enum MockAsio::Call;
     expect_call_order(driver, {set_rate, create, dispose, set_rate});
     driver.check_closed();
@@ -619,16 +608,9 @@ void test_failed_rate_change(bool partial_change)
         }
     };
     {
-        wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
-        std::string reason;
-        try {
-            (void)wavplay::playback::play_tracks(session, path);
-        } catch (const std::runtime_error& error) {
-            reason = error.what();
-        }
-        if (reason != "ASIO setSampleRate failed: ASE_HWMalfunction (-999)") {
-            throw std::runtime_error("Lost original clock configuration error: " + reason);
-        }
+        MockSession session(driver);
+        expect_runtime_error_message("clock configuration failure", "ASIO setSampleRate failed: ASE_HWMalfunction (-999)",
+            [&] { (void)wavplay::playback::play_tracks(session, path); });
         expect("no buffers after failed clock configuration", driver.creates, 0);
         expect("no start after failed clock configuration", driver.starts, 0);
         driver.set_rate_result = ASE_OK;
@@ -638,7 +620,7 @@ void test_failed_rate_change(bool partial_change)
         session.close();
     }
     expect("set and restore after a hardware failure", driver.set_rates.size(), partial_change ? 2 : 1);
-    expect("release after a hardware failure", static_cast<int>(driver.sample_rate == (partial_change ? 48000 : 88200)), 1);
+    expect_true("release after a hardware failure", driver.sample_rate == (partial_change ? 48000 : 88200));
     driver.check_closed();
 }
 
@@ -650,17 +632,17 @@ void test_rate_restore_after_second_track()
     RegisteredDriver driver;
     driver.ticks_after_start = {1, 1, 1};
     {
-        wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
-        const auto result = wavplay::playback::play_tracks(session, first_path, second_path);
-        expect("device session completed the pair", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+        MockSession session(driver);
+        expect("device session completed the pair", wavplay::playback::play_tracks(session, first_path, second_path),
+            wavplay::playback::PlaybackResult::completed);
         expect("clock changed only for second track", driver.set_rates.size(), 1);
-        expect("retained second track clock", static_cast<int>(driver.sample_rate == 44100), 1);
+        expect_true("retained second track clock", driver.sample_rate == 44100);
         // A new play returns to the original clock. Closing must leave it there.
-        const auto again = wavplay::playback::play_tracks(session, first_path);
-        expect("play again at 48 kHz", static_cast<int>(again), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+        expect("play again at 48 kHz", wavplay::playback::play_tracks(session, first_path),
+            wavplay::playback::PlaybackResult::completed);
         session.close();
     }
-    expect("first track's original device clock restored", static_cast<int>(driver.sample_rate == 48000), 1);
+    expect_true("first track's original device clock restored", driver.sample_rate == 48000);
     expect("clock settings after release", driver.set_rates.size(), 2);
     driver.check_closed();
 }
@@ -672,9 +654,9 @@ void test_rate_restore_failure(bool reject_setting)
     RegisteredDriver driver;
     driver.ticks_after_start = {1};
     {
-        wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
-        const auto result = wavplay::playback::play_tracks(session, path);
-        expect("play before refused restoration", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+        MockSession session(driver);
+        expect("play before refused restoration", wavplay::playback::play_tracks(session, path),
+            wavplay::playback::PlaybackResult::completed);
         driver.set_rate_result = reject_setting ? ASE_InvalidMode : ASE_OK;
         driver.keep_old_rate = !reject_setting;
         std::string reason;
@@ -684,15 +666,15 @@ void test_rate_restore_failure(bool reject_setting)
             reason = error.what();
         }
         if (reason.find("restore") == std::string::npos) {
-            throw std::runtime_error("Missing rate restoration diagnostic: " + reason);
+            fail("Missing rate restoration diagnostic: " + reason);
         }
         expect("device released on restoration failure", driver.references, 0);
         session.close();
     }
     expect("settings including refused restoration", driver.set_rates.size(), 2);
-    expect("restore requested the original rate", static_cast<int>(driver.set_rates.back() == 48000), 1);
+    expect_true("restore requested the original rate", driver.set_rates.back() == 48000);
     driver.check_closed();
-    expect("device reopened after restore failure", static_cast<int>(probe(driver).sample_rate == 44100), 1);
+    expect_true("device reopened after restore failure", probe(driver).sample_rate == 44100);
     driver.check_closed();
 }
 
@@ -724,9 +706,10 @@ void test_rate_transition_reopens_session()
         driver.ticks_per_start = 8;
         wavplay::playback::PlaybackDiagnostics report{};
         {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
-            const auto result = wavplay::playback::play_tracks(session, wavplay::media::WavReader(first), wavplay::media::WavReader(second), &report);
-            expect("reopened transition completed", static_cast<int>(result), static_cast<int>(completed));
+            MockSession session(driver);
+            expect("reopened transition completed",
+                wavplay::playback::play_tracks(session, wavplay::media::WavReader(first), wavplay::media::WavReader(second), &report),
+                completed);
             expect("only the second WAV changed the clock", driver.set_rates.size(), 1);
             expect_calls("second init", driver.lifecycle_calls(1), {can_rate, set_rate, create, start, stop, dispose});
             session.close();
@@ -734,14 +717,13 @@ void test_rate_transition_reopens_session()
         expect("driver initialized per segment", driver.opens.size(), 2);
         expect("first driver released before the second init", driver.opens[1].releases, 1);
         expect("first buffers disposed before release", driver.opens[1].disposals, 1);
-        expect("same owner window after reopening",
-            static_cast<int>(driver.opens[0].window && driver.opens[0].window == driver.opens[1].window), 1);
+        expect_true("same owner window after reopening", driver.opens[0].window && driver.opens[0].window == driver.opens[1].window);
         expect("overload inquiry for each initialized driver", driver.overload_inquiries, 2);
         // A width left over from 48 kHz would be 544; the fresh init reports the 44.1 kHz width.
         check_buffer_setup(report.segments[0].value(), 544, 48000, ASIOSTInt24LSB, 544);
         check_buffer_setup(report.segments[1].value(), 512, 44100, ASIOSTInt24LSB, 512);
-        expect("callbacks wrote only the requested half", static_cast<int>(driver.peer_untouched), 1);
-        expect("first WAV's clock restored on release", static_cast<int>(driver.sample_rate == 48000), 1);
+        expect_true("callbacks wrote only the requested half", driver.peer_untouched);
+        expect_true("first WAV's clock restored on release", driver.sample_rate == 48000);
         driver.check_closed();
     }
     {
@@ -749,13 +731,14 @@ void test_rate_transition_reopens_session()
         ReopenDriver driver;
         driver.ticks_per_start = 8;
         {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
-            const auto result = wavplay::playback::play_tracks(session, wavplay::media::WavReader(second), wavplay::media::WavReader(first));
-            expect("transition back to the original clock", static_cast<int>(result), static_cast<int>(completed));
+            MockSession session(driver);
+            expect("transition back to the original clock",
+                wavplay::playback::play_tracks(session, wavplay::media::WavReader(second), wavplay::media::WavReader(first)),
+                completed);
             session.close();
         }
         expect("set, then restore before reopening", driver.set_rates.size(), 2);
-        expect("restored the original clock", static_cast<int>(driver.set_rates.back() == 48000), 1);
+        expect_true("restored the original clock", driver.set_rates.back() == 48000);
         const auto first_init = driver.calls.begin() + static_cast<std::ptrdiff_t>(driver.opens.at(1).calls);
         expect("both settings made by the first instance", std::count(driver.calls.begin(), first_init, set_rate), 2);
         expect_calls("reopened at the WAV clock", driver.lifecycle_calls(1), {create, start, stop, dispose});
@@ -770,7 +753,7 @@ void test_rate_transition_reopens_session()
             }
         };
         {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
+            MockSession session(driver);
             expect_throw<std::runtime_error>("second init failure", [&] {
                 (void)wavplay::playback::play_tracks(session, wavplay::media::WavReader(second), wavplay::media::WavReader(first));
             });
@@ -778,7 +761,7 @@ void test_rate_transition_reopens_session()
             expect_throw<std::logic_error>("no driver after a failed reopen", [&] { (void)session.driver(); });
             session.close();
         }
-        expect("original clock restored before the failed init", static_cast<int>(driver.sample_rate == 48000), 1);
+        expect_true("original clock restored before the failed init", driver.sample_rate == 48000);
         expect("no second start after a failed init", driver.starts, 1);
         driver.check_closed();
     }
@@ -812,19 +795,19 @@ void test_clock_restoration_boundary(RestoreNotice notice)
         }
     };
     {
-        wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
+        MockSession session(driver);
         const auto result = wavplay::playback::play_tracks(session, first, second);
-        expect("rate restoration callback delivered", static_cast<int>(notified), 1);
+        expect_true("rate restoration callback delivered", notified);
         const bool uninterrupted = notice == RestoreNotice::restored_clock;
-        expect("restored clock vs hardware fault", static_cast<int>(result),
-            static_cast<int>(uninterrupted ? completed : notice == RestoreNotice::no_clock ? driver_error : reinitialize_required));
+        expect("restored clock vs hardware fault", result,
+            uninterrupted ? completed : notice == RestoreNotice::no_clock ? driver_error : reinitialize_required);
         expect("second start only with a valid clock and no reset", driver.starts, uninterrupted ? 2 : 1);
         // This instance did not change the device clock. Its owner's earlier
         // obligation was settled before reopening.
         driver.sample_rate = 88200;
         session.close();
     }
-    expect("new external setting preserved", static_cast<int>(driver.sample_rate == 88200), 1);
+    expect_true("new external setting preserved", driver.sample_rate == 88200);
     driver.check_closed();
 }
 
@@ -844,9 +827,10 @@ void test_start_silence()
         driver.ticks_per_start = 24;
         wavplay::playback::PlaybackDiagnostics report{};
         {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation());
-            const auto result = wavplay::playback::play_tracks(session, wavplay::media::WavReader(first), {}, &report);
-            expect("single track after start silence", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+            MockSession session(driver, {});
+            expect("single track after start silence",
+                wavplay::playback::play_tracks(session, wavplay::media::WavReader(first), {}, &report),
+                wavplay::playback::PlaybackResult::completed);
             session.close();
         }
         expect("reported start silence", report.segments[0].value().start_silence_blocks, blocks48);
@@ -858,9 +842,10 @@ void test_start_silence()
         LifecycleDriver driver;
         driver.ticks_per_start = 24;
         {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation());
-            const auto result = wavplay::playback::play_tracks(session, wavplay::media::WavReader(first), wavplay::media::WavReader(next));
-            expect("gapless pair after start silence", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+            MockSession session(driver, {});
+            expect("gapless pair after start silence",
+                wavplay::playback::play_tracks(session, wavplay::media::WavReader(first), wavplay::media::WavReader(next)),
+                wavplay::playback::PlaybackResult::completed);
             session.close();
         }
         expect("one stream for a same-rate pair", driver.starts, 1);
@@ -881,10 +866,10 @@ void test_start_silence()
         };
         wavplay::playback::PlaybackDiagnostics report{};
         {
-            wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation());
-            const auto result = wavplay::playback::play_tracks(session, wavplay::media::WavReader(first),
-                wavplay::media::WavReader(other_rate), &report);
-            expect("transition after start silence", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+            MockSession session(driver, {});
+            expect("transition after start silence",
+                wavplay::playback::play_tracks(session, wavplay::media::WavReader(first), wavplay::media::WavReader(other_rate), &report),
+                wavplay::playback::PlaybackResult::completed);
             session.close();
         }
         expect("first segment start silence", report.segments[0].value().start_silence_blocks, blocks48);
@@ -897,7 +882,7 @@ void test_start_silence()
         LifecycleDriver driver;
         for (const auto invalid : {-1ms, wavplay::asio::max_start_silence + 1ms}) {
             expect_throw<std::invalid_argument>("start silence out of range", [&] {
-                wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = invalid});
+                MockSession session(driver, {.start_silence = invalid});
             });
         }
         expect("no driver opened for an invalid start silence", driver.attempts, 0);
@@ -912,7 +897,7 @@ void test_reentrant_device_close()
     driver.ticks_after_start = {1};
     unsigned attempts{};
     {
-        wavplay::asio::DriverSession session(selected, GetDesktopWindow(), driver.activation(), {.start_silence = no_start_silence});
+        MockSession session(driver);
         driver.on_call = [&](MockAsio::Call call) {
             // A driver call can dispatch a message on this same owner thread.
             if ((call == MockAsio::Call::set_rate && driver.set_rates.empty()) || call == MockAsio::Call::dispose) {
@@ -923,12 +908,12 @@ void test_reentrant_device_close()
                 expect("reentrant reopen kept the initialized driver", driver.inits, 1);
             }
         };
-        const auto result = wavplay::playback::play_tracks(session, path);
-        expect("play survives reentrant close", static_cast<int>(result), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+        expect("play survives reentrant close", wavplay::playback::play_tracks(session, path),
+            wavplay::playback::PlaybackResult::completed);
         session.close();
     }
     expect("reentrant close during setting and disposal", attempts, 2);
-    expect("restored after playback releases driver", static_cast<int>(driver.sample_rate == 48000), 1);
+    expect_true("restored after playback releases driver", driver.sample_rate == 48000);
     driver.check_closed();
 }
 

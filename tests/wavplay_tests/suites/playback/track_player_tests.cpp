@@ -1,19 +1,20 @@
 #include "suites/suites.h"
+#include "wavplay/core/memory.h"
+#include "wavplay/media/wav_reader.h"
 #include "wavplay/playback/playback_signal.h"
 #include "wavplay/playback/track_player.h"
 #include "doubles/mock_asio.h"
-#include "framework/test_suite.h"
 #include "fixtures/call_gate.h"
-#include "fixtures/wav_builder.h"
 #include "fixtures/playback_fixture.h"
+#include "fixtures/ring_fixture.h"
 #include "fixtures/track_player_fixture.h"
-#include "wavplay/media/wav_reader.h"
+#include "fixtures/wav_builder.h"
+#include "framework/test_suite.h"
 
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
-#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -24,15 +25,52 @@ namespace {
 
 using namespace wavplay_test;
 using namespace std::chrono_literals;
+using wavplay::playback::PlaybackResult;
+
+enum class FaultPoint { active, on_stop, on_dispose };
+
+void inject_fault(DacQueueAsio& driver, FaultPoint point, long selector)
+{
+    switch (point) {
+    case FaultPoint::active:
+        driver.fault(selector);
+        break;
+    case FaultPoint::on_stop:
+        driver.fault_on_stop = selector;
+        break;
+    case FaultPoint::on_dispose:
+        driver.fault_on_dispose = selector;
+        break;
+    }
+}
+
+PlaybackResult fault_result(long selector)
+{
+    return selector == kAsioOverload ? PlaybackResult::underrun : PlaybackResult::reinitialize_required;
+}
+
+void expect_system_error_cause(const std::exception_ptr& cause, std::string_view label, DWORD code, std::string_view prefix)
+{
+    expect_true(std::string(label) + " keeps its cause", static_cast<bool>(cause));
+    try {
+        std::rethrow_exception(cause);
+    } catch (const std::system_error& error) {
+        expect_true(std::string(label) + " matches the Win32 error and API",
+            error.code() == std::error_code(static_cast<int>(code), std::system_category()) &&
+            std::string_view(error.what()).starts_with(prefix));
+    }
+}
 
 void test_buffer_size_on_resume()
 {
     // Pause inside start before A is filled, retaining exactly the four PCM
     // frames in prefilled B. A subsequent Play must re-query the stopped device.
-    for (unsigned scenario = 0; scenario < 3; ++scenario) {
-        TempFile file;
-        const auto pcm = samples(7);
-        wavplay::playback::TrackPlayer playback(file.write(wave({pcm16(2, 48000), {"data", pcm}})));
+    enum class ResumeScenario { auto_width, manual_fits, manual_refused };
+    TempFile file;
+    const auto pcm = samples(7);
+    const auto* path = file.write(wave({pcm16(2, 48000), {"data", pcm}}));
+    for (const auto scenario : {ResumeScenario::auto_width, ResumeScenario::manual_fits, ResumeScenario::manual_refused}) {
+        wavplay::playback::TrackPlayer playback(path);
         MockAsio driver;
         driver.buffer_size = {2, 16, 4, 2};
         driver.latency = 4;
@@ -42,17 +80,18 @@ void test_buffer_size_on_resume()
                 playback.request_pause();
             }
         };
-        MockSession session(driver, {.start_silence = no_start_silence, .buffer_frames = scenario == 0 ? 0 : 4});
+        const bool automatic = scenario == ResumeScenario::auto_width;
+        MockSession session(driver, {.start_silence = no_start_silence, .buffer_frames = automatic ? 0 : 4});
         wavplay::playback::PlaybackDiagnostics report{};
-        expect("pause retains manual-width prefill", playback.play(session, &report), wavplay::playback::PlaybackResult::paused);
+        expect("pause retains manual-width prefill", playback.play(session, &report), PlaybackResult::paused);
         expect("pause position uses actual submitted width", playback.position_frames(), 4);
         expect("first allocation uses four frames", report.segments[0]->buffer_frames, 4);
         const Bytes prefix(pcm.begin(), pcm.begin() + 4 * 4);
         check_submitted_pcm(driver.runs.at(0).submitted, 4, prefix, 8);
 
-        const bool refused = scenario == 2;
+        const bool refused = scenario == ResumeScenario::manual_refused;
         driver.buffer_size = refused ? MockAsio::BufferSize{8, 16, 8, 8} : MockAsio::BufferSize{2, 16, 8, 2};
-        const long resumed_width = scenario == 0 ? 8 : 4;
+        const long resumed_width = automatic ? 8 : 4;
         driver.latency = resumed_width;
         if (refused) {
             expect_throw<std::invalid_argument>("resumed range rejects the retained manual width", [&] {
@@ -63,7 +102,7 @@ void test_buffer_size_on_resume()
             expect("refused resume never starts", driver.starts, 1);
             expect_true("refused resume publishes no allocation", !report.segments[0]);
         } else {
-            expect("resume completes at the fresh range", playback.play(session, &report), wavplay::playback::PlaybackResult::completed);
+            expect("resume completes at the fresh range", playback.play(session, &report), PlaybackResult::completed);
             expect("zero follows changed preferred; manual stays exact", report.segments[0]->buffer_frames, resumed_width);
             expect("resumed track reaches EOF", playback.position_frames(), 7);
             const Bytes suffix(pcm.begin() + 4 * 4, pcm.end());
@@ -87,23 +126,21 @@ void test_resident_transport_lifetime()
     };
     TempFile file;
     const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1)}));
-    SYSTEM_INFO system{};
-    GetSystemInfo(&system);
+    const auto page = wavplay::core::page_size();
     const auto before = minimum_working_set();
     {
         wavplay::playback::TrackPlayer playback(path);
-        expect("retained transport owns one private locked page", minimum_working_set(), before + system.dwPageSize);
+        expect("retained transport owns one private locked page", minimum_working_set(), before + page);
         for (unsigned pass = 0; pass < 2; ++pass) {
             MockAsio driver;
             driver.ticks_after_start = {1};
             MockSession session(driver);
             wavplay::playback::PlaybackDiagnostics diagnostics;
             playback.stop();
-            expect("resident transport plays again", playback.play(session, &diagnostics),
-                wavplay::playback::PlaybackResult::completed);
+            expect("resident transport plays again", playback.play(session, &diagnostics), PlaybackResult::completed);
             expect_true("TrackPlayer reports its request flags as locked", diagnostics.segments[0]->request_pages_locked);
             expect_true("TrackPlayer reports renderer pages as locked", diagnostics.segments[0]->renderer_pages_locked);
-            expect("only retained request page survives completed playback", minimum_working_set(), before + system.dwPageSize);
+            expect("only retained request page survives completed playback", minimum_working_set(), before + page);
         }
     }
     expect("transport destruction returns its private page quota", minimum_working_set(), before);
@@ -113,17 +150,18 @@ void test_idle_stop_and_replay()
 {
     constexpr std::size_t frames = 7 * DacQueueAsio::block + 11;
     const auto data = pcm16_ramp(2, frames, 0x4567);
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), data}));
     for (const bool paused : {false, true}) {
-        TempFile file;
-        wavplay::playback::TrackPlayer playback(file.write(wave({pcm16(2, 48000), data})));
+        wavplay::playback::TrackPlayer playback(path);
         DacQueueAsio driver(DacQueueAsio::Position::zero, true);
         auto done = start(driver, playback);
         if (paused) {
             submit_until(driver, 2 * DacQueueAsio::block);
             playback.request_pause();
         }
-        expect("normal idle state before Stop", static_cast<int>(finish(driver, done)),
-            static_cast<int>(paused ? wavplay::playback::PlaybackResult::paused : wavplay::playback::PlaybackResult::completed));
+        expect("normal idle state before Stop", finish(driver, done),
+            paused ? PlaybackResult::paused : PlaybackResult::completed);
         playback.stop();
         playback.stop();
         expect("idle Stop resets position", playback.position_frames(), 0);
@@ -135,8 +173,7 @@ void test_idle_stop_and_replay()
         playback.request_pause();
         playback.request_stop();
         done = start(driver, playback);
-        expect("Play after idle Stop restarts", static_cast<int>(finish(driver, done)),
-            static_cast<int>(wavplay::playback::PlaybackResult::completed));
+        expect("Play after idle Stop restarts", finish(driver, done), PlaybackResult::completed);
         check_heard(driver, data.payload, frames);
     }
 }
@@ -160,8 +197,7 @@ void test_stop_pause_priority()
             playback.request_pause();
         }
         playback.request_stop();
-        expect("Stop wins over Pause in either order", static_cast<int>(finish_without_callbacks(done)),
-            static_cast<int>(wavplay::playback::PlaybackResult::stopped));
+        expect("Stop wins over Pause in either order", finish_without_callbacks(done), PlaybackResult::stopped);
         expect("repeated Stop rewinds once", playback.position_frames(), 0);
         expect("one stop per active run", driver.stops, pass + 1);
         expect("one dispose per active run", driver.disposals, pass + 1);
@@ -169,8 +205,7 @@ void test_stop_pause_priority()
     }
     clear_capture(driver);
     auto done = start(driver, playback);
-    expect("repeated Stop leaves a reusable request", static_cast<int>(finish(driver, done)),
-        static_cast<int>(wavplay::playback::PlaybackResult::completed));
+    expect("repeated Stop leaves a reusable request", finish(driver, done), PlaybackResult::completed);
     check_heard(driver, data.payload, frames);
 }
 
@@ -178,33 +213,39 @@ void test_stop_handoffs()
 {
     constexpr std::size_t frames = 7 * DacQueueAsio::block + 11;
     const auto data = pcm16_ramp(2, frames, 0x3456);
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), data}));
     // The request can arrive inside start, after a pause drain, after an EOF
     // drain, or while the allocation is being retired. It still wins until return.
-    for (unsigned where = 0; where < 4; ++where) {
-        TempFile file;
-        wavplay::playback::TrackPlayer playback(file.write(wave({pcm16(2, 48000), data})));
+    enum class StopHandoff { start, pause_stop, eof_stop, dispose };
+    for (const auto where : {StopHandoff::start, StopHandoff::pause_stop, StopHandoff::eof_stop, StopHandoff::dispose}) {
+        wavplay::playback::TrackPlayer playback(path);
         DacQueueAsio driver(DacQueueAsio::Position::zero, true);
-        if (where == 0) {
+        switch (where) {
+        case StopHandoff::start:
             driver.before_preroll = [&] {
                 expect_throw<std::logic_error>("idle stop API rejects an active request", [&] { playback.stop(); });
                 playback.request_stop();
             };
-        } else if (where < 3) {
+            break;
+        case StopHandoff::pause_stop:
+        case StopHandoff::eof_stop:
             driver.before_stop = [&] { playback.request_stop(); };
-        } else {
+            break;
+        case StopHandoff::dispose:
             driver.on_call = [&](MockAsio::Call call) {
                 if (call == MockAsio::Call::dispose) {
                     playback.request_stop();
                 }
             };
+            break;
         }
         auto done = start(driver, playback);
-        if (where == 1) {
+        if (where == StopHandoff::pause_stop) {
             submit_until(driver, 2 * DacQueueAsio::block);
             playback.request_pause();
         }
-        expect("Stop accepted during driver handoff", static_cast<int>(finish(driver, done)),
-            static_cast<int>(wavplay::playback::PlaybackResult::stopped));
+        expect("Stop accepted during driver handoff", finish(driver, done), PlaybackResult::stopped);
         expect("handoff Stop resets position", playback.position_frames(), 0);
         expect("handoff Stop stops once", driver.stops, 1);
         expect("handoff Stop disposes once", driver.disposals, 1);
@@ -213,8 +254,7 @@ void test_stop_handoffs()
         driver.on_call = {};
         clear_capture(driver);
         done = start(driver, playback);
-        expect("handoff Stop restarts from the beginning", static_cast<int>(finish(driver, done)),
-            static_cast<int>(wavplay::playback::PlaybackResult::completed));
+        expect("handoff Stop restarts from the beginning", finish(driver, done), PlaybackResult::completed);
         check_heard(driver, data.payload, frames);
     }
 }
@@ -223,10 +263,11 @@ void test_stop_during_setup()
 {
     constexpr std::size_t frames = 7 * DacQueueAsio::block + 11;
     const auto data = pcm16_ramp(2, frames, 0x5678);
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), data}));
     for (const bool packed24 : {false, true}) {
         for (const auto boundary : {MockAsio::Call::rate, MockAsio::Call::create, MockAsio::Call::latency}) {
-            TempFile file;
-            wavplay::playback::TrackPlayer playback(file.write(wave({pcm16(2, 48000), data})));
+            wavplay::playback::TrackPlayer playback(path);
             DacQueueAsio driver(DacQueueAsio::Position::zero, packed24);
             bool requested{};
             driver.on_call = [&](MockAsio::Call call) {
@@ -237,9 +278,8 @@ void test_stop_during_setup()
             };
             // This hook runs on the control thread inside the driver call.
             // No callback or timer is needed to make progress through setup.
-            expect("Stop during setup returns stopped", static_cast<int>(play_in_session(driver, playback, 3ms)),
-                static_cast<int>(wavplay::playback::PlaybackResult::stopped));
-            expect("setup Stop boundary was reached", static_cast<int>(requested), 1);
+            expect("Stop during setup returns stopped", play_in_session(driver, playback, 3ms), PlaybackResult::stopped);
+            expect_true("setup Stop boundary was reached", requested);
             expect("setup Stop rewinds position", playback.position_frames(), 0);
             expect("setup Stop never starts the driver", driver.starts, 0);
             expect("setup Stop does not stop an unstarted driver", driver.stops, 0);
@@ -248,12 +288,11 @@ void test_stop_during_setup()
             expect("setup Stop disposes only allocated buffers", driver.disposals, allocations);
             expect("setup Stop submits no PCM", driver.heard.size(), 0);
             if (allocations) {
-                expect("setup Stop leaves unstarted buffers untouched", static_cast<int>(driver.untouched_on_dispose), 1);
+                expect_true("setup Stop leaves unstarted buffers untouched", driver.untouched_on_dispose);
             }
             driver.on_call = {};
             auto done = start(driver, playback);
-            expect("Play after setup Stop completes", static_cast<int>(finish(driver, done)),
-                static_cast<int>(wavplay::playback::PlaybackResult::completed));
+            expect("Play after setup Stop completes", finish(driver, done), PlaybackResult::completed);
             check_heard(driver, data.payload, frames);
         }
     }
@@ -261,18 +300,18 @@ void test_stop_during_setup()
 
 void test_stop_setup_faults()
 {
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const auto boundary : {MockAsio::Call::rate, MockAsio::Call::create, MockAsio::Call::latency}) {
         for (const long selector : {kAsioResetRequest, kAsioOverload}) {
             for (const bool fault_first : {false, true}) {
-                TempFile file;
-                wavplay::playback::TrackPlayer playback(file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})));
+                wavplay::playback::TrackPlayer playback(path);
                 DacQueueAsio driver(DacQueueAsio::Position::zero);
                 // Retain the registered notification entry points after one
                 // healthy Stop, as a real driver can between allocations.
                 auto done = start(driver, playback);
                 playback.request_stop();
-                expect("initial Stop before setup fault", static_cast<int>(finish_without_callbacks(done)),
-                    static_cast<int>(wavplay::playback::PlaybackResult::stopped));
+                expect("initial Stop before setup fault", finish_without_callbacks(done), PlaybackResult::stopped);
                 bool notified{};
                 driver.on_call = [&](MockAsio::Call call) {
                     if (call != boundary || notified) {
@@ -287,11 +326,8 @@ void test_stop_setup_faults()
                         playback.request_stop();
                     }
                 };
-                const auto expected = selector == kAsioOverload ? wavplay::playback::PlaybackResult::underrun :
-                    wavplay::playback::PlaybackResult::reinitialize_required;
-                expect("setup fault wins over Stop in either order", static_cast<int>(play_in_session(driver, playback, 3ms)),
-                    static_cast<int>(expected));
-                expect("setup fault boundary was reached", static_cast<int>(notified), 1);
+                expect("setup fault wins over Stop in either order", play_in_session(driver, playback, 3ms), fault_result(selector));
+                expect_true("setup fault boundary was reached", notified);
                 expect("faulted setup never starts a new stream", driver.starts, 1);
                 expect("faulted setup does not stop an unstarted stream", driver.stops, 1);
                 const unsigned allocations = boundary == MockAsio::Call::rate ? 1 : 2;
@@ -316,8 +352,7 @@ void test_stop_with_live_producer()
     DacQueueAsio driver(DacQueueAsio::Position::zero, true);
     auto done = start(driver, playback);
     playback.request_stop();
-    expect("Stop wakes and joins the waiting producer", static_cast<int>(finish_without_callbacks(done)),
-        static_cast<int>(wavplay::playback::PlaybackResult::stopped));
+    expect("Stop wakes and joins the waiting producer", finish_without_callbacks(done), PlaybackResult::stopped);
     expect("Stop with unread WAV resets position", playback.position_frames(), 0);
     expect("Stop with unread WAV disposes buffers", driver.disposals, 1);
     clear_capture(driver);
@@ -325,30 +360,23 @@ void test_stop_with_live_producer()
     // A Windows scheduling wait can exceed the requested millisecond. Advance
     // several virtual DAC periods per wait so 2,001 blocks do not consume the
     // watchdog solely because of timer granularity; keep the five-second bound.
-    expect("Play after stopping a live producer completes", static_cast<int>(finish(driver, done, 16)),
-        static_cast<int>(wavplay::playback::PlaybackResult::completed));
+    expect("Play after stopping a live producer completes", finish(driver, done, 16), PlaybackResult::completed);
     expect("restarted long WAV reaches EOF", playback.position_frames(), frames);
     check_heard(driver, data.payload, frames);
 }
 
 void test_stop_faults()
 {
-    for (unsigned where = 0; where < 3; ++where) {
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
+    for (const auto where : {FaultPoint::active, FaultPoint::on_stop, FaultPoint::on_dispose}) {
         for (const long selector : {kAsioOverload, kAsioResetRequest}) {
-            TempFile file;
-            wavplay::playback::TrackPlayer playback(file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})));
+            wavplay::playback::TrackPlayer playback(path);
             DacQueueAsio driver(DacQueueAsio::Position::zero);
             auto done = start(driver, playback);
-            if (where == 0) {
-                driver.fault(selector);
-            } else if (where == 1) {
-                driver.fault_on_stop = selector;
-            } else {
-                driver.fault_on_dispose = selector;
-            }
+            inject_fault(driver, where, selector);
             playback.request_stop();
-            const auto wanted = selector == kAsioOverload ? wavplay::playback::PlaybackResult::underrun : wavplay::playback::PlaybackResult::reinitialize_required;
-            expect("driver fault wins over Stop", static_cast<int>(finish_without_callbacks(done)), static_cast<int>(wanted));
+            expect("driver fault wins over Stop", finish_without_callbacks(done), fault_result(selector));
             expect("faulted Stop disposes buffers", driver.disposals, 1);
             playback.stop();
             expect_throw<std::logic_error>("Stop cannot clear a driver fault", [&] { (void)play_in_session(driver, playback); });
@@ -356,8 +384,7 @@ void test_stop_faults()
         }
     }
     for (const bool failed_stop : {false, true}) {
-        TempFile file;
-        wavplay::playback::TrackPlayer playback(file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})));
+        wavplay::playback::TrackPlayer playback(path);
         DacQueueAsio driver(DacQueueAsio::Position::zero);
         driver.fail_stop = failed_stop;
         driver.fail_dispose = !failed_stop;
@@ -372,43 +399,44 @@ void test_stop_faults()
 
 void test_stop_preserves_idle_faults()
 {
-    for (unsigned where = 0; where < 4; ++where) {
-        TempFile file;
-        wavplay::playback::TrackPlayer playback(file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})));
+    enum class IdleStopCase { rate_before_stop, paused_then_reset, stopped_then_reset, completed_then_reset };
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
+    for (const auto kind : {IdleStopCase::rate_before_stop, IdleStopCase::paused_then_reset,
+             IdleStopCase::stopped_then_reset, IdleStopCase::completed_then_reset}) {
+        wavplay::playback::TrackPlayer playback(path);
         DacQueueAsio driver(DacQueueAsio::Position::zero);
         auto done = start(driver, playback);
-        if (where == 2) {
+        if (kind == IdleStopCase::stopped_then_reset) {
             playback.request_stop();
-            expect("active Stop before idle fault", static_cast<int>(finish_without_callbacks(done)),
-                static_cast<int>(wavplay::playback::PlaybackResult::stopped));
+            expect("active Stop before idle fault", finish_without_callbacks(done), PlaybackResult::stopped);
         } else {
-            if (where != 3) {
+            const bool completed = kind == IdleStopCase::completed_then_reset;
+            if (!completed) {
                 playback.request_pause();
             }
-            expect("healthy state before idle Stop", static_cast<int>(finish(driver, done)),
-                static_cast<int>(where == 3 ? wavplay::playback::PlaybackResult::completed : wavplay::playback::PlaybackResult::paused));
+            expect("healthy state before idle Stop", finish(driver, done),
+                completed ? PlaybackResult::completed : PlaybackResult::paused);
         }
-        if (where == 0) {
+        const bool lost_rate = kind == IdleStopCase::rate_before_stop;
+        if (lost_rate) {
             driver.rate_notification(0);
         }
         playback.stop();
         expect("idle Stop clears displayed position", playback.position_frames(), 0);
-        if (where != 0) {
+        if (!lost_rate) {
             driver.message_notification(kAsioResetRequest, 0, nullptr, nullptr);
         }
         // Both notifications abort the request, but only reset permits reinitialization.
-        const auto fault = where == 0 ? wavplay::playback::PlaybackResult::driver_error :
-            wavplay::playback::PlaybackResult::reinitialize_required;
-        if (where == 3) {
+        const auto fault = lost_rate ? PlaybackResult::driver_error : PlaybackResult::reinitialize_required;
+        if (kind == IdleStopCase::completed_then_reset) {
             // Idle supervision reported the fault first, so Play only refuses.
-            expect("idle supervision reports the fault preserved by Stop",
-                static_cast<int>(playback.take_idle_fault() == fault), 1);
+            expect_true("idle supervision reports the fault preserved by Stop", playback.take_idle_fault() == fault);
         } else {
-            expect("idle Stop preserves fault through next Play", static_cast<int>(play_in_session(driver, playback)),
-                static_cast<int>(fault));
+            expect("idle Stop preserves fault through next Play", play_in_session(driver, playback), fault);
             expect("Play reporting an idle fault keeps the stopped position", playback.position_frames(), 0);
         }
-        expect("an idle fault is reported once", static_cast<int>(playback.take_idle_fault().has_value()), 0);
+        expect_true("an idle fault is reported once", !playback.take_idle_fault().has_value());
         expect_throw<std::logic_error>("reported idle fault refuses a later Play", [&] { (void)play_in_session(driver, playback); });
         expect("idle fault never creates another allocation", driver.creates, 1);
         expect("idle fault never starts another stream", driver.starts, 1);
@@ -439,24 +467,23 @@ void test_preroll_and_latency()
 
 void test_pause_during_start()
 {
+    constexpr std::size_t frames = 7 * DacQueueAsio::block + 11;
+    const auto data = pcm16_ramp(2, frames, 0x1234);
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), data}));
     for (const auto silence : {0ms, 3ms}) {
-        constexpr std::size_t frames = 7 * DacQueueAsio::block + 11;
-        const auto data = pcm16_ramp(2, frames, 0x1234);
-        TempFile file;
-        wavplay::playback::TrackPlayer playback(file.write(wave({pcm16(2, 48000), data})));
+        wavplay::playback::TrackPlayer playback(path);
         DacQueueAsio driver(DacQueueAsio::Position::zero, true);
         driver.preroll_switches = 5;
         driver.before_preroll = [&] { playback.request_pause(); };
         auto done = start(driver, playback, silence);
-        expect("pause inside start", static_cast<int>(finish(driver, done)),
-            static_cast<int>(wavplay::playback::PlaybackResult::paused));
+        expect("pause inside start", finish(driver, done), PlaybackResult::paused);
         const std::size_t expected = silence == 0ms ? DacQueueAsio::block : 0;
         expect("only prefilled PCM retained", playback.position_frames(), expected);
         check_heard(driver, data.payload, expected, silence == 0ms ? 0 : 3 * DacQueueAsio::block);
         driver.before_preroll = {};
         done = start(driver, playback, silence);
-        expect("resume after pause inside start", static_cast<int>(finish(driver, done)),
-            static_cast<int>(wavplay::playback::PlaybackResult::completed));
+        expect("resume after pause inside start", finish(driver, done), PlaybackResult::completed);
         check_heard(driver, data.payload, frames, silence == 0ms ? 0 : 3 * DacQueueAsio::block);
     }
 }
@@ -474,12 +501,12 @@ void test_repeated_pause()
         submit_until(driver, 2 * DacQueueAsio::block);
         playback.request_pause();
         playback.request_pause(); // Repeated requests must not consume another source block.
-        expect("repeated pause", static_cast<int>(finish(driver, done)), static_cast<int>(wavplay::playback::PlaybackResult::paused));
+        expect("repeated pause", finish(driver, done), PlaybackResult::paused);
         expect("repeated pause position", playback.position_frames(), pass * 2 * DacQueueAsio::block);
         check_heard(driver, data.payload, pass * 2 * DacQueueAsio::block);
     }
     auto done = start(driver, playback);
-    expect("finish after repeated pause", static_cast<int>(finish(driver, done)), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+    expect("finish after repeated pause", finish(driver, done), PlaybackResult::completed);
     check_heard(driver, data.payload, frames);
 }
 
@@ -493,31 +520,25 @@ void test_pause_after_eof()
     auto done = start(driver, playback);
     submit_until(driver, frames);
     playback.request_pause();
-    expect("EOF drain takes precedence", static_cast<int>(finish(driver, done)), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+    expect("EOF drain takes precedence", finish(driver, done), PlaybackResult::completed);
     expect("EOF position", playback.position_frames(), frames);
     check_heard(driver, data.payload, frames);
 }
 
 void test_pause_faults()
 {
-    for (unsigned where = 0; where < 3; ++where) {
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
+    for (const auto where : {FaultPoint::active, FaultPoint::on_stop, FaultPoint::on_dispose}) {
         for (const long selector : {kAsioOverload, kAsioResetRequest}) {
-            TempFile file;
-            wavplay::playback::TrackPlayer playback(file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})));
+            wavplay::playback::TrackPlayer playback(path);
             DacQueueAsio driver(DacQueueAsio::Position::zero);
             auto done = start(driver, playback);
             submit_until(driver, 2 * DacQueueAsio::block);
             playback.request_pause();
             driver.advance_dac_block(); // Accept pause, but leave the queued PCM in the drain.
-            if (where == 0) {
-                driver.fault(selector);
-            } else if (where == 1) {
-                driver.fault_on_stop = selector;
-            } else {
-                driver.fault_on_dispose = selector;
-            }
-            const auto wanted = selector == kAsioOverload ? wavplay::playback::PlaybackResult::underrun : wavplay::playback::PlaybackResult::reinitialize_required;
-            expect("fault overrides pause", static_cast<int>(finish(driver, done)), static_cast<int>(wanted));
+            inject_fault(driver, where, selector);
+            expect("fault overrides pause", finish(driver, done), fault_result(selector));
             expect("fault does not commit source position", playback.position_frames(), 0);
             expect("fault disposes buffers", driver.disposals, 1);
             expect_throw<std::logic_error>("faulted playback cannot resume", [&] { (void)play_in_session(driver, playback); });
@@ -525,8 +546,7 @@ void test_pause_faults()
         }
     }
     for (const bool start_failure : {false, true}) {
-        TempFile file;
-        wavplay::playback::TrackPlayer playback(file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})));
+        wavplay::playback::TrackPlayer playback(path);
         DacQueueAsio driver(DacQueueAsio::Position::zero);
         driver.fail_start = start_failure;
         driver.fail_stop = !start_failure;
@@ -547,23 +567,15 @@ void test_read_failure_with_request(bool stop)
     constexpr std::size_t two_seconds = 2 * 48000;
     const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 3 * 48000 + 11, 1)}));
     wavplay::playback::TrackPlayer playback(path);
-    const auto handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "open pause failure lock");
-    }
-    const std::unique_ptr<void, decltype(&CloseHandle)> lock(handle, &CloseHandle);
-    const auto offset = static_cast<DWORD>(wavplay::media::WavReader(path).info().data_offset + two_seconds * 4);
     // The initial two seconds remain readable, but the first refill fails.
-    if (!LockFile(lock.get(), offset, 0, 4, 0)) {
-        throw std::system_error(static_cast<int>(GetLastError()), std::system_category(), "lock pause refill");
-    }
+    const auto lock = lock_wav_frame(path, two_seconds);
     DacQueueAsio driver(DacQueueAsio::Position::zero);
     bool request_during_failed_stop{};
     driver.before_stop = [&] {
         // Synchronize on the actual failure, not an assumed producer delay.
         // This is the control thread's stop handoff, before disposal and before
         // play() can decide whether the position is resumable.
-        request_during_failed_stop = wavplay::playback::notifications().result() == wavplay::playback::PlaybackResult::read_error;
+        request_during_failed_stop = wavplay::playback::notifications().result() == PlaybackResult::read_error;
         if (stop) {
             playback.request_stop();
             playback.request_stop();
@@ -577,18 +589,9 @@ void test_read_failure_with_request(bool stop)
     for (unsigned tick = 0; tick < 1004; ++tick) {
         driver.advance_dac_block();
     }
-    expect("read failure takes precedence over user request", static_cast<int>(finish(driver, done)),
-        static_cast<int>(wavplay::playback::PlaybackResult::read_error));
-    expect("user request coincides with failed stop", static_cast<int>(request_during_failed_stop), 1);
-    const auto cause = playback.result_cause();
-    expect_true("read failure keeps the producer's cause", static_cast<bool>(cause));
-    try {
-        std::rethrow_exception(cause);
-    } catch (const std::system_error& error) {
-        expect_true("read failure cause is ReadFile's lock violation",
-            error.code() == std::error_code(ERROR_LOCK_VIOLATION, std::system_category()) &&
-            std::string_view(error.what()).starts_with("ReadFile"));
-    }
+    expect("read failure takes precedence over user request", finish(driver, done), PlaybackResult::read_error);
+    expect_true("user request coincides with failed stop", request_during_failed_stop);
+    expect_system_error_cause(playback.result_cause(), "read failure", ERROR_LOCK_VIOLATION, "ReadFile");
     expect("read failure does not commit source position", playback.position_frames(), 0);
     expect("read failure stops the driver", driver.stops, 1);
     expect("read failure disposes the buffers", driver.disposals, 1);
@@ -602,15 +605,15 @@ void test_read_failure_with_request(bool stop)
 void test_fault_while_paused()
 {
     enum class IdleFault { reset, overload, lost_clock };
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const auto fault : {IdleFault::reset, IdleFault::overload, IdleFault::lost_clock}) {
-        TempFile file;
-        wavplay::playback::TrackPlayer playback(file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})));
+        wavplay::playback::TrackPlayer playback(path);
         DacQueueAsio driver(DacQueueAsio::Position::zero);
         auto done = start(driver, playback);
         submit_until(driver, 2 * DacQueueAsio::block);
         playback.request_pause();
-        expect("normal pause before idle fault", static_cast<int>(finish(driver, done)),
-            static_cast<int>(wavplay::playback::PlaybackResult::paused));
+        expect("normal pause before idle fault", finish(driver, done), PlaybackResult::paused);
         expect("confirmed position before idle fault", playback.position_frames(), 2 * DacQueueAsio::block);
         if (fault == IdleFault::lost_clock) {
             driver.rate_notification(0);
@@ -618,15 +621,13 @@ void test_fault_while_paused()
             expect("idle notification acknowledged", driver.message_notification(
                 fault == IdleFault::overload ? kAsioOverload : kAsioResetRequest, 0, nullptr, nullptr), 1);
         }
-        const auto wanted = fault == IdleFault::overload ? wavplay::playback::PlaybackResult::underrun :
-            fault == IdleFault::reset ? wavplay::playback::PlaybackResult::reinitialize_required :
-            wavplay::playback::PlaybackResult::driver_error;
-        expect("fault while paused ends the next Play instead of resuming", static_cast<int>(play_in_session(driver, playback)),
-            static_cast<int>(wanted));
+        const auto wanted = fault == IdleFault::overload ? PlaybackResult::underrun :
+            fault == IdleFault::reset ? PlaybackResult::reinitialize_required : PlaybackResult::driver_error;
+        expect("fault while paused ends the next Play instead of resuming", play_in_session(driver, playback), wanted);
         expect("idle fault does not restart", driver.starts, 1);
         expect("idle fault does not create new buffers", driver.creates, 1);
         expect("idle fault preserves confirmed position", playback.position_frames(), 2 * DacQueueAsio::block);
-        expect("Play reported the idle fault", static_cast<int>(playback.take_idle_fault().has_value()), 0);
+        expect_true("Play reported the idle fault", !playback.take_idle_fault().has_value());
         if (fault == IdleFault::reset) {
             // Close can race recovery after the reset was already reported.
             // Its normal clock restoration is harmless, but a new fatal fault
@@ -636,7 +637,7 @@ void test_fault_while_paused()
             expect_true("restoration does not report reset twice", !playback.take_idle_fault());
             driver.message_notification(kAsioOverload, 0, nullptr, nullptr);
             expect_true("final release reports a fatal fault after a reported reset",
-                playback.take_idle_fault() == wavplay::playback::PlaybackResult::underrun);
+                playback.take_idle_fault() == PlaybackResult::underrun);
             expect_true("superseding fatal fault is reported once", !playback.take_idle_fault());
         }
         expect_throw<std::logic_error>("idle fault remains latched", [&] { (void)play_in_session(driver, playback); });
@@ -655,8 +656,7 @@ void test_owned_pause_request()
         MockAsio driver;
         driver.ticks_after_start = {1};
         MockSession session(driver);
-        expect("validated pause request completes", static_cast<int>(playback.play(session)),
-            static_cast<int>(wavplay::playback::PlaybackResult::completed));
+        expect("validated pause request completes", playback.play(session), PlaybackResult::completed);
         check_submitted_pcm(driver.submitted, driver.width, samples(1), 2);
         expect("retained file protects later resume", probe_file_access(path, GENERIC_WRITE | DELETE), ERROR_SHARING_VIOLATION);
     }
@@ -670,7 +670,7 @@ void test_owned_pause_request()
 
 void test_playlist_many_short_tracks()
 {
-    using enum wavplay::playback::PlaybackResult;
+    using enum PlaybackResult;
     TempFile first, second;
     const auto a = samples(1, 0x31), b = samples(3, 0x71);
     const std::wstring first_path = first.write(wave({pcm16(2, 48000), {"data", a}}));
@@ -680,8 +680,7 @@ void test_playlist_many_short_tracks()
     for (unsigned index = 0; index < 101; ++index) {
         const bool odd = index % 2 != 0;
         paths.push_back(odd ? second_path : first_path);
-        const auto& pcm = odd ? b : a;
-        expected.insert(expected.end(), pcm.begin(), pcm.end());
+        expected.append_range(odd ? b : a);
     }
     wavplay::playback::TrackPlayer playback(paths);
     MockAsio driver;
@@ -710,7 +709,7 @@ void test_playlist_many_short_tracks()
 
 void test_playlist_pause_across_boundary()
 {
-    using enum wavplay::playback::PlaybackResult;
+    using enum PlaybackResult;
     TempFile first, second, third;
     const auto a = samples(3, 0x11), b = samples(10, 0x41), c = samples(4, 0x71);
     const std::wstring pa = first.write(wave({pcm16(2, 48000), {"data", a}}));
@@ -735,7 +734,7 @@ void test_playlist_pause_across_boundary()
     expect("resume reaches third track", playback.track_index(), 2);
     expect("resume reaches third-track EOF", playback.position_frames(), 4);
     Bytes suffix(b.begin() + 5 * 4, b.end());
-    suffix.insert(suffix.end(), c.begin(), c.end());
+    suffix.append_range(c);
     check_submitted_pcm(driver.runs[1].submitted, 8, suffix, driver.runs[1].stopped_at);
     playback.select(1);
     expect("explicit selection resets position", playback.position_frames(), 0);
@@ -743,7 +742,7 @@ void test_playlist_pause_across_boundary()
 
 void test_playlist_many_rates_and_refusal()
 {
-    using enum wavplay::playback::PlaybackResult;
+    using enum PlaybackResult;
     TempFile first, second;
     const auto pcm = samples(1, 0x51);
     const std::wstring pa = first.write(wave({pcm16(2, 44100), {"data", pcm}}));
@@ -787,7 +786,7 @@ void test_playlist_many_rates_and_refusal()
 
 void test_playlist_rejected_track_and_retry()
 {
-    using enum wavplay::playback::PlaybackResult;
+    using enum PlaybackResult;
     TempFile first, incompatible, last;
     const auto a = samples(3, 0x21), c = samples(2, 0x61);
     const std::wstring pa = first.write(wave({pcm16(2, 48000), {"data", a}}));
@@ -801,7 +800,7 @@ void test_playlist_rejected_track_and_retry()
     expect("unconvertible third item refuses without skipping", playback.play(session), next_track_rejected);
     expect("third item becomes selected", playback.track_index(), 2);
     Bytes prefix = a;
-    prefix.insert(prefix.end(), a.begin(), a.end());
+    prefix.append_range(a);
     check_submitted_pcm(driver.runs[0].submitted, 2, prefix, driver.runs[0].stopped_at);
     expect("bad item itself remains retryable", playback.play(session), next_track_rejected);
     expect("refused first item does not start", driver.starts, 1);
@@ -812,11 +811,12 @@ void test_playlist_rejected_track_and_retry()
 
 void test_playlist_refusal_keeps_idle_supervision()
 {
-    using enum wavplay::playback::PlaybackResult;
-    for (unsigned fault = 0; fault < 3; ++fault) {
-        TempFile first, incompatible;
-        const std::wstring pa = first.write(wave({pcm16(2, 48000), {"data", samples(1)}}));
-        const std::wstring pb = incompatible.write(wave({pcm_integer(2, 48000, 24), pcm24_ramp(2, 1)}));
+    using enum PlaybackResult;
+    enum class RefusalFault { reset, overload, rate_change };
+    TempFile first, incompatible;
+    const std::wstring pa = first.write(wave({pcm16(2, 48000), {"data", samples(1)}}));
+    const std::wstring pb = incompatible.write(wave({pcm_integer(2, 48000, 24), pcm24_ramp(2, 1)}));
+    for (const auto fault : {RefusalFault::reset, RefusalFault::overload, RefusalFault::rate_change}) {
         wavplay::playback::TrackPlayer playback(std::vector<std::wstring>{pa, pb});
         MockAsio driver;
         driver.latency = 0;
@@ -825,10 +825,11 @@ void test_playlist_refusal_keeps_idle_supervision()
         expect("first refusal retains device", playback.play(session), next_track_rejected);
         expect("explicit retry refuses the same item", playback.play(session), next_track_rejected);
         expect_true("refusal remains supervised", playback.idle_fault_event() != nullptr);
-        if (fault == 0) { driver.message_notification(kAsioResetRequest, 0, nullptr, nullptr); }
-        else if (fault == 1) { driver.message_notification(kAsioOverload, 0, nullptr, nullptr); }
+        if (fault == RefusalFault::reset) { driver.message_notification(kAsioResetRequest, 0, nullptr, nullptr); }
+        else if (fault == RefusalFault::overload) { driver.message_notification(kAsioOverload, 0, nullptr, nullptr); }
         else { driver.rate_notification(44100); }
-        const auto expected = fault == 0 ? reinitialize_required : fault == 1 ? underrun : driver_error;
+        const auto expected = fault == RefusalFault::reset ? reinitialize_required :
+            fault == RefusalFault::overload ? underrun : driver_error;
         expect_true("post-refusal idle fault is observed", playback.take_idle_fault() == expected);
         playback.select(0);
         expect_throw<std::logic_error>("selection cannot erase an idle device fault", [&] { (void)playback.play(session); });
@@ -837,7 +838,7 @@ void test_playlist_refusal_keeps_idle_supervision()
 
 void test_playlist_width_refusal()
 {
-    using enum wavplay::playback::PlaybackResult;
+    using enum PlaybackResult;
     TempFile first, second, third;
     const auto a = samples(3, 0x21), c = samples(2, 0x61);
     const std::wstring pa = first.write(wave({pcm16(2, 48000), {"data", a}}));
@@ -872,7 +873,7 @@ void test_playlist_width_refusal()
 
 void test_playlist_late_invalid_file()
 {
-    using enum wavplay::playback::PlaybackResult;
+    using enum PlaybackResult;
     TempFile first, removed;
     const auto pcm = samples(2, 0x31);
     const std::wstring pa = first.write(wave({pcm16(2, 48000), {"data", pcm}}));
@@ -884,27 +885,16 @@ void test_playlist_late_invalid_file()
     driver.ticks_after_start = {5, 5};
     MockSession session(driver);
     // Both the reader's open and the retry's reopen keep CreateFileW's own error.
-    const auto expect_missing_cause = [&](const std::string& name) {
-        const auto cause = playback.result_cause();
-        expect_true(name + " keeps the open failure", static_cast<bool>(cause));
-        try {
-            std::rethrow_exception(cause);
-        } catch (const std::system_error& error) {
-            expect_true(name + " is CreateFileW's missing file",
-                error.code() == std::error_code(ERROR_FILE_NOT_FOUND, std::system_category()) &&
-                std::string_view(error.what()).starts_with("CreateFileW"));
-        }
-    };
     expect("removed third track refuses after first two", playback.play(session), next_track_rejected);
-    expect_missing_cause("removed track refusal");
+    expect_system_error_cause(playback.result_cause(), "removed track refusal", ERROR_FILE_NOT_FOUND, "CreateFileW");
     expect("removed track is selected", playback.track_index(), 2);
     expect("removed track has zero position", playback.position_frames(), 0);
     expect("removed track has no retained metadata", playback.frame_count(), 0);
     Bytes expected = pcm;
-    expected.insert(expected.end(), pcm.begin(), pcm.end());
+    expected.append_range(pcm);
     check_submitted_pcm(driver.runs[0].submitted, 2, expected, driver.runs[0].stopped_at);
     expect("missing selected item can be retried", playback.play(session), next_track_rejected);
-    expect_missing_cause("missing item's retry");
+    expect_system_error_cause(playback.result_cause(), "missing item's retry", ERROR_FILE_NOT_FOUND, "CreateFileW");
     expect("a failed reopen never starts the driver", driver.starts, 1);
     playback.select(3);
     expect("later valid selection works after missing file", playback.play(session), completed);
@@ -912,7 +902,7 @@ void test_playlist_late_invalid_file()
 
 void test_playlist_validates_whole_run_before_start()
 {
-    using enum wavplay::playback::PlaybackResult;
+    using enum PlaybackResult;
     TempFile first, valid, invalid;
     const auto pcm = samples(2, 0x31);
     const std::wstring pa = first.write(wave({pcm16(2, 48000), {"data", pcm}}));
@@ -946,7 +936,7 @@ void test_playlist_validates_whole_run_before_start()
 
 void test_playlist_stop_while_run_is_prepared()
 {
-    using enum wavplay::playback::PlaybackResult;
+    using enum PlaybackResult;
     // The reader validates every following same-rate item before priming. The
     // gate holds its open of the second item while a Stop, or a driver reset
     // that ends the request's phase, arrives. The reader must not open the
@@ -967,8 +957,8 @@ void test_playlist_stop_while_run_is_prepared()
         driver.latency = 0;
         driver.ticks_after_start = {12, 12};
         Bytes expected = a;
-        expected.insert(expected.end(), b.begin(), b.end());
-        expected.insert(expected.end(), c.begin(), c.end());
+        expected.append_range(b);
+        expected.append_range(c);
         if (reset) {
             // A complete run hands the driver the callbacks it notifies through.
             MockSession session(driver);
@@ -978,7 +968,7 @@ void test_playlist_stop_while_run_is_prepared()
         const auto creates = driver.creates, starts = driver.starts;
         OpenGate second_open(pb.c_str()), third_open(pc.c_str());
         bool quit_left{};
-        TestThread<wavplay::playback::PlaybackResult> done([&] {
+        TestThread<PlaybackResult> done([&] {
             MockSession session(driver); // The control thread is a COM STA from here.
             if (quit) {
                 PostQuitMessage(47);
@@ -1030,7 +1020,6 @@ void test_long_block_control_wakes()
     // for a signal event left set before streaming. A fixed 1 s or 980 ms period
     // gives at most six, a progress wake that is never armed at most two, and the
     // wake period used alone as the watchdog ends the request after 500 ms.
-    using wavplay::playback::PlaybackResult;
     constexpr std::uint32_t rate = 48000;
     TempFile file;
     wavplay::playback::TrackPlayer playback(file.write(wave({pcm16(2, rate), pcm16_ramp(2, rate * 8)})));
@@ -1056,8 +1045,7 @@ void test_long_block_control_wakes()
         &wakes};
     const auto result = playback.play(session, nullptr, observer);
     const auto elapsed = std::chrono::steady_clock::now() - wakes.started;
-    expect("a driver without switches ends at the callback watchdog", static_cast<int>(result),
-        static_cast<int>(PlaybackResult::driver_error));
+    expect("a driver without switches ends at the callback watchdog", result, PlaybackResult::driver_error);
     expect_true("the long-block stream started", wakes.streaming);
     expect_true("long blocks wake the control thread twice a second (" + std::to_string(wakes.polls) + " polls)",
         wakes.polls >= 7 && wakes.polls <= 9);

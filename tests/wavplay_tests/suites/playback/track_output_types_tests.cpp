@@ -24,7 +24,7 @@ void check_raw_dac_run(const DacQueueAsio& driver, std::size_t run_index, const 
     // Keep the entire hardware timeline: a source +0 is not removable padding,
     // and -0, NaNs and subnormals must never be compared as floating values.
     const auto& run = driver.dac_runs.at(run_index);
-    expect("raw DAC emitted every expected source frame", static_cast<int>(run.size() >= silence + count), 1);
+    expect_true("raw DAC emitted every expected source frame", run.size() >= silence + count);
     for (std::size_t frame = 0; frame < run.size(); ++frame) {
         for (std::size_t channel = 0; channel < 2; ++channel) {
             std::array<std::uint8_t, 8> expected{};
@@ -47,7 +47,7 @@ void check_raw_dac_run(const DacQueueAsio& driver, std::size_t run_index, const 
 void submit_raw_until(DacQueueAsio& driver, std::size_t frames)
 {
     for (unsigned tick = 0; driver.submitted_frames() < frames; ++tick) {
-        if (tick == 1000) { throw std::runtime_error("Mock driver did not submit the raw frame boundary"); }
+        if (tick == 1000) { fail("Mock driver did not submit the raw frame boundary"); }
         driver.advance_dac_block();
     }
 }
@@ -81,12 +81,12 @@ void test_float_dac_output(const FloatOutputCase& output, std::uint8_t source_bi
     auto done = start(driver, playback);
     submit_raw_until(driver, silence + paused);
     playback.request_pause();
-    expect("float output Pause", static_cast<int>(finish(driver, done)), static_cast<int>(wavplay::playback::PlaybackResult::paused));
+    expect("float output Pause", finish(driver, done), wavplay::playback::PlaybackResult::paused);
     expect("float output retained frame includes source zeros", playback.position_frames(), paused);
     check_raw_dac_run(driver, 0, data.payload, channels, source_bits, source_is_float32, 0, paused, silence);
     expect("float output Pause drains queued samples", driver.discarded_pcm, 0);
     done = start(driver, playback);
-    expect("float output Resume completes", static_cast<int>(finish(driver, done)), static_cast<int>(wavplay::playback::PlaybackResult::completed));
+    expect("float output Resume completes", finish(driver, done), wavplay::playback::PlaybackResult::completed);
     check_raw_dac_run(driver, 1, data.payload, channels, source_bits, source_is_float32, paused, frames - paused, silence);
     expect("float output Resume reaches EOF", playback.position_frames(), frames);
     expect("float output EOF drains queued samples", driver.discarded_pcm, 0);
@@ -96,17 +96,15 @@ void test_float_dac_output(const FloatOutputCase& output, std::uint8_t source_bi
     done = start(driver, playback);
     submit_raw_until(driver, silence + paused);
     playback.request_stop();
-    expect("float output Stop needs no callback", static_cast<int>(finish_without_callbacks(done)),
-        static_cast<int>(wavplay::playback::PlaybackResult::stopped));
+    expect("float output Stop needs no callback", finish_without_callbacks(done), wavplay::playback::PlaybackResult::stopped);
     expect("float output Stop rewinds", playback.position_frames(), 0);
     const auto emitted = driver.dac_runs.at(0).size();
     const auto prefix = emitted > silence ? emitted - silence : 0;
-    expect("float output Stop emits a proper prefix", static_cast<int>(prefix > 0 && prefix < frames), 1);
+    expect_true("float output Stop emits a proper prefix", prefix > 0 && prefix < frames);
     check_raw_dac_run(driver, 0, data.payload, channels, source_bits, source_is_float32, 0, prefix, silence);
     clear_capture(driver);
     done = start(driver, playback);
-    expect("float output Play after Stop completes", static_cast<int>(finish(driver, done)),
-        static_cast<int>(wavplay::playback::PlaybackResult::completed));
+    expect("float output Play after Stop completes", finish(driver, done), wavplay::playback::PlaybackResult::completed);
     check_raw_dac_run(driver, 0, data.payload, channels, source_bits, source_is_float32, 0, frames, silence);
     expect("float output replay drains queued samples", driver.discarded_pcm, 0);
     expect("float output disposes every allocation", driver.disposals, driver.creates);
@@ -118,8 +116,7 @@ void test_float_dac_output(const FloatOutputCase& output, std::uint8_t source_bi
     short_driver.latency = 193;
     short_driver.preroll_switches = 5;
     auto short_done = start(short_driver, short_track, 0ms);
-    expect("one-frame float output completes", static_cast<int>(finish(short_driver, short_done)),
-        static_cast<int>(wavplay::playback::PlaybackResult::completed));
+    expect("one-frame float output completes", finish(short_driver, short_done), wavplay::playback::PlaybackResult::completed);
     check_raw_dac_run(short_driver, 0, short_data.payload, channels, source_bits, source_is_float32, 0, 1, 0);
     expect("one-frame float output retains source length", short_track.position_frames(), 1);
     expect("one-frame float output drains the last sample", short_driver.discarded_pcm, 0);
