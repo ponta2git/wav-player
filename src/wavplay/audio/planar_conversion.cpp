@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
-#include <cstring>
 
 namespace wavplay::audio {
 namespace {
@@ -40,6 +39,12 @@ struct Planes {
     __m128i left;
     __m128i right;
 };
+
+std::uint32_t load_le_u24(const std::byte* sample) noexcept
+{
+    return std::uint32_t{load_le<std::uint16_t>(sample)} |
+        (std::uint32_t{static_cast<std::uint8_t>(sample[2])} << 16);
+}
 
 template<std::size_t Bytes, bool BigEndian>
 void store_sample(std::byte* target, std::uint32_t bits) noexcept
@@ -128,7 +133,6 @@ template<bool Mono, bool BigEndian>
 void pcm16_to_int24(const std::byte* source, std::size_t frames, std::byte* left, std::byte* right) noexcept
 {
     constexpr std::size_t frame_bytes = Mono ? 2 : 4;
-    constexpr std::size_t right_offset = Mono ? 0 : 2;
     // Four frames become 12 packed bytes per channel: a zero low byte, then the
     // PCM16 word, so full-scale PCM16 occupies bits 23..8. Each 16-byte store also
     // writes 4 zero bytes past the 12; the next store or the scalar tail
@@ -166,16 +170,10 @@ void pcm16_to_int24(const std::byte* source, std::size_t frames, std::byte* left
     for (; i < frames; ++i) {
         const auto* frame = source + i * frame_bytes;
         // Full-scale PCM16 occupies bits 23..8 of the packed 24-bit integer.
-        if constexpr (!BigEndian) {
-            auto* l = left + 3 * i;
-            auto* r = right + 3 * i;
-            l[0] = r[0] = std::byte{};
-            std::memcpy(l + 1, frame, 2);
-            std::memcpy(r + 1, frame + right_offset, 2);
-        } else {
-            store_sample<3, true>(left + 3 * i, std::uint32_t{load_le<std::uint16_t>(frame)} << 8);
-            store_sample<3, true>(right + 3 * i, std::uint32_t{load_le<std::uint16_t>(frame + right_offset)} << 8);
-        }
+        const auto l = std::uint32_t{load_le<std::uint16_t>(frame)} << 8;
+        const auto r = Mono ? l : std::uint32_t{load_le<std::uint16_t>(frame + 2)} << 8;
+        store_sample<3, BigEndian>(left + 3 * i, l);
+        store_sample<3, BigEndian>(right + 3 * i, r);
     }
 }
 
@@ -235,7 +233,6 @@ void pcm24_to_int24(const std::byte* source, std::size_t frames, std::byte* left
         core::duplicate_block(left, right, source, frames * 3);
     } else {
         constexpr std::size_t frame_bytes = Mono ? 3 : 6;
-        constexpr std::size_t right_offset = Mono ? 0 : 3;
         std::size_t i = 0;
         if constexpr (Mono) {
             const auto pack = _mm_setr_epi8(2, 1, 0, 5, 4, 3, 8, 7, 6, 11, 10, 9,
@@ -266,17 +263,9 @@ void pcm24_to_int24(const std::byte* source, std::size_t frames, std::byte* left
         }
         for (; i < frames; ++i) {
             const auto* frame = source + i * frame_bytes;
-            if constexpr (!BigEndian) {
-                std::memcpy(left + 3 * i, frame, 3);
-                std::memcpy(right + 3 * i, frame + right_offset, 3);
-            } else {
-                const auto read = [](const std::byte* sample) {
-                    return std::uint32_t{load_le<std::uint16_t>(sample)} | (std::uint32_t{static_cast<std::uint8_t>(sample[2])} << 16);
-                };
-                const auto l = read(frame), r = Mono ? l : read(frame + right_offset);
-                store_sample<3, true>(left + 3 * i, l);
-                store_sample<3, true>(right + 3 * i, r);
-            }
+            const auto l = load_le_u24(frame), r = Mono ? l : load_le_u24(frame + 3);
+            store_sample<3, BigEndian>(left + 3 * i, l);
+            store_sample<3, BigEndian>(right + 3 * i, r);
         }
     }
 }
@@ -319,10 +308,7 @@ void pcm24_to_int32(const std::byte* source, std::size_t frames, std::byte* left
     }
     for (auto n = frames & (group_frames - 1); n != 0; --n, ++i) {
         const auto* frame = source + i * frame_bytes;
-        const auto read = [](const std::byte* sample) {
-            return (std::uint32_t{load_le<std::uint16_t>(sample)} << 8) | (std::uint32_t{static_cast<std::uint8_t>(sample[2])} << 24);
-        };
-        const auto l = read(frame), r = Mono ? l : read(frame + 3);
+        const auto l = load_le_u24(frame) << 8, r = Mono ? l : load_le_u24(frame + 3) << 8;
         store_int32<ValidBits, BigEndian>(left + 4 * i, l);
         store_int32<ValidBits, BigEndian>(right + 4 * i, r);
     }
@@ -332,8 +318,6 @@ template<bool Mono, bool BigEndian>
 void pcm24_in32_to_int24(const std::byte* source, std::size_t frames, std::byte* left, std::byte* right) noexcept
 {
     constexpr std::size_t frame_bytes = Mono ? 4 : 8;
-    // The right sample's container; its three valid bytes start one byte later.
-    constexpr std::size_t right_container = Mono ? 0 : 4;
     std::size_t i = 0;
     if constexpr (Mono) {
         const auto pack = BigEndian
@@ -364,13 +348,10 @@ void pcm24_in32_to_int24(const std::byte* source, std::size_t frames, std::byte*
     for (; i < frames; ++i) {
         const auto* frame = source + i * frame_bytes;
         // The source's low byte was validated as zero before conversion.
-        if constexpr (!BigEndian) {
-            std::memcpy(left + 3 * i, frame + 1, 3);
-            std::memcpy(right + 3 * i, frame + right_container + 1, 3);
-        } else {
-            store_sample<3, true>(left + 3 * i, load_le<std::uint32_t>(frame) >> 8);
-            store_sample<3, true>(right + 3 * i, load_le<std::uint32_t>(frame + right_container) >> 8);
-        }
+        const auto l = load_le<std::uint32_t>(frame) >> 8;
+        const auto r = Mono ? l : load_le<std::uint32_t>(frame + 4) >> 8;
+        store_sample<3, BigEndian>(left + 3 * i, l);
+        store_sample<3, BigEndian>(right + 3 * i, r);
     }
 }
 
@@ -419,19 +400,22 @@ void pcm32_to_int32(const std::byte* source, std::size_t frames, std::byte* left
     }
 }
 
-// Each *_converter selector names every source, output width and 32-bit integer
-// container valid-bit count it maps and returns nullptr for any other, so no
-// unnamed combination falls through to a default kernel. Alignment, the valid
-// bits of 16-bit, 24-bit and Float outputs, and lossy pairs (fewer output valid
-// bits than the source, PCM32 to Float32) are checked only by
-// find_planar_converter; the selectors return a kernel for them.
+// Each *_converter selector names only the lossless source/output pairs it maps
+// and returns nullptr for any other, so no unreachable or lossy kernel is
+// instantiated or falls through to a default. Alignment and output width/valid
+// bit shape are checked once in find_planar_converter.
 template<bool Mono, unsigned ValidBits, bool BigEndian>
 PlanarConvertFn int32_converter(const SampleFormat& source) noexcept
 {
     if (source == int16_le) { return pcm16_to_int32<Mono, ValidBits, BigEndian>; }
-    if (source == int24_le) { return pcm24_to_int32<Mono, ValidBits, BigEndian>; }
-    // PCM32 and validated MSB-aligned PCM24/32 share the Int32 working layout.
-    if (source == int24_in32_le || source == int32_le) { return pcm32_to_int32<Mono, ValidBits, BigEndian>; }
+    if constexpr (ValidBits >= 24) {
+        if (source == int24_le) { return pcm24_to_int32<Mono, ValidBits, BigEndian>; }
+        // PCM32 and validated MSB-aligned PCM24/32 share the Int32 working layout.
+        if (source == int24_in32_le) { return pcm32_to_int32<Mono, ValidBits, BigEndian>; }
+    }
+    if constexpr (ValidBits == 32) {
+        if (source == int32_le) { return pcm32_to_int32<Mono, 32, BigEndian>; }
+    }
     return nullptr;
 }
 
@@ -445,7 +429,7 @@ struct NormalizedWords {
 // saving xmm registers on every call.
 __forceinline __m128i select_words(__m128i mask, __m128i yes, __m128i no) noexcept
 {
-    return _mm_or_si128(_mm_and_si128(mask, yes), _mm_andnot_si128(mask, no));
+    return _mm_blendv_epi8(no, yes, mask);
 }
 
 template<int Shift>
@@ -480,16 +464,21 @@ struct FloatWords {
     __m128i second;
 };
 
-template<int FractionShift>
+template<int FractionShift, bool BothHalves = true>
 __forceinline FloatWords pack_float64(__m128i sign, __m128i exponent, __m128i fraction) noexcept
 {
     const auto empty = _mm_setzero_si128();
     const auto high = _mm_or_si128(sign, _mm_slli_epi32(exponent, 20));
-    return {
-        _mm_or_si128(_mm_unpacklo_epi32(empty, high),
-            _mm_slli_epi64(_mm_unpacklo_epi32(fraction, empty), FractionShift)),
-        _mm_or_si128(_mm_unpackhi_epi32(empty, high),
-            _mm_slli_epi64(_mm_unpackhi_epi32(fraction, empty), FractionShift))};
+    // Adding in 64-bit lanes absorbs a normalized implicit leading bit into bit 52
+    // when callers pass (bias - 1), and matches bitwise OR when bit 52 is zero.
+    FloatWords result{};
+    result.first = _mm_add_epi64(_mm_unpacklo_epi32(empty, high),
+        _mm_slli_epi64(_mm_unpacklo_epi32(fraction, empty), FractionShift));
+    if constexpr (BothHalves) {
+        result.second = _mm_add_epi64(_mm_unpackhi_epi32(empty, high),
+            _mm_slli_epi64(_mm_unpackhi_epi32(fraction, empty), FractionShift));
+    }
+    return result;
 }
 
 template<bool FromFloat, std::size_t SourceBytes, std::size_t OutputBytes, bool BigEndian>
@@ -509,17 +498,15 @@ __forceinline FloatWords encode_float_words(__m128i samples) noexcept
             _mm_andnot_si128(exponent_zero, _mm_add_epi32(exponent, _mm_set1_epi32(896))));
         // The same shift preserves normal fractions and every NaN payload bit,
         // including the quiet/signaling bit. Infinity has a zero fraction.
-        result = pack_float64<29>(sign, widened_exponent, fraction);
-        // Only Float32 subnormals (magnitude below 2^-126) become normal Float64
-        // values and need the integer normalization.
+        result = pack_float64<29, false>(sign, widened_exponent, fraction);
+        // Only Float32 subnormals (magnitude below 2^-126) in the low two lanes
+        // become normal Float64 values and need integer normalization.
         const auto subnormal = _mm_andnot_si128(_mm_cmpeq_epi32(fraction, empty), exponent_zero);
-        if (_mm_movemask_epi8(subnormal) != 0) {
+        if ((_mm_movemask_epi8(subnormal) & 0xff) != 0) {
             const auto normalized = normalize_words(fraction);
-            const auto tiny_exponent = _mm_sub_epi32(_mm_set1_epi32(905), normalized.leading);
-            const auto tiny_fraction = _mm_and_si128(normalized.significand, _mm_set1_epi32(INT32_MAX));
-            const auto widened = pack_float64<21>(sign, tiny_exponent, tiny_fraction);
+            const auto tiny_exponent = _mm_sub_epi32(_mm_set1_epi32(904), normalized.leading);
+            const auto widened = pack_float64<21, false>(sign, tiny_exponent, normalized.significand);
             result.first = select_words(_mm_unpacklo_epi32(subnormal, subnormal), widened.first, result.first);
-            result.second = select_words(_mm_unpackhi_epi32(subnormal, subnormal), widened.second, result.second);
         }
     } else {
         // Samples are signed PCM at Int32 scale. Unsigned two's-complement
@@ -529,12 +516,13 @@ __forceinline FloatWords encode_float_words(__m128i samples) noexcept
         const auto normalized = normalize_words<SourceBytes == 2>(magnitude);
         const auto is_zero = _mm_cmpeq_epi32(magnitude, empty);
         if constexpr (OutputBytes == 4) {
-            const auto exponent = _mm_slli_epi32(_mm_sub_epi32(_mm_set1_epi32(127), normalized.leading), 23);
-            const auto fraction = _mm_and_si128(_mm_srli_epi32(normalized.significand, 8), _mm_set1_epi32(0x7fffff));
-            result.first = _mm_or_si128(sign, _mm_andnot_si128(is_zero, _mm_or_si128(exponent, fraction)));
+            // Bias 126 + the implicit leading 1 at bit 23 gives biased exponent 127 - leading.
+            const auto exponent = _mm_slli_epi32(_mm_sub_epi32(_mm_set1_epi32(126), normalized.leading), 23);
+            result.first = _mm_or_si128(sign,
+                _mm_andnot_si128(is_zero, _mm_add_epi32(exponent, _mm_srli_epi32(normalized.significand, 8))));
         } else {
-            const auto exponent = _mm_andnot_si128(is_zero, _mm_sub_epi32(_mm_set1_epi32(1023), normalized.leading));
-            result = pack_float64<21>(sign, exponent, _mm_and_si128(normalized.significand, _mm_set1_epi32(INT32_MAX)));
+            const auto exponent = _mm_andnot_si128(is_zero, _mm_sub_epi32(_mm_set1_epi32(1022), normalized.leading));
+            result = pack_float64<21>(sign, exponent, normalized.significand);
         }
     }
     if constexpr (BigEndian) {
@@ -543,7 +531,9 @@ __forceinline FloatWords encode_float_words(__m128i samples) noexcept
         } else {
             const auto reverse = _mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
             result.first = _mm_shuffle_epi8(result.first, reverse);
-            result.second = _mm_shuffle_epi8(result.second, reverse);
+            if constexpr (!FromFloat) {
+                result.second = _mm_shuffle_epi8(result.second, reverse);
+            }
         }
     }
     return result;
@@ -596,11 +586,8 @@ Planes load_float_inputs(const std::byte* source) noexcept
                 pshufb_zero, 3, 4, 5, pshufb_zero, 6, 7, 8, pshufb_zero, 9, 10, 11));
             return {samples, samples};
         } else {
-            const auto split = _mm_setr_epi8(pshufb_zero, 0, 1, 2, pshufb_zero, 6, 7, 8,
-                pshufb_zero, 3, 4, 5, pshufb_zero, 9, 10, 11);
-            const auto first = _mm_shuffle_epi8(load_twelve(source), split);
-            const auto second = _mm_shuffle_epi8(load_twelve(source + 12), split);
-            return {_mm_unpacklo_epi64(first, second), _mm_unpackhi_epi64(first, second)};
+            const auto halves = load_pcm24_group<false>(source);
+            return {_mm_unpacklo_epi64(halves.left, halves.right), _mm_unpackhi_epi64(halves.left, halves.right)};
         }
     } else {
         static_assert(SourceBytes == 4);
@@ -609,7 +596,7 @@ Planes load_float_inputs(const std::byte* source) noexcept
             return {samples, samples};
         } else if constexpr (TwoFrames) {
             const auto separated = _mm_shuffle_epi32(load_le<__m128i>(source), _MM_SHUFFLE(3, 1, 2, 0));
-            return {_mm_unpacklo_epi64(separated, _mm_setzero_si128()), _mm_srli_si128(separated, 8)};
+            return {separated, _mm_srli_si128(separated, 8)};
         } else if constexpr (Mono) {
             const auto samples = load_le<__m128i>(source);
             return {samples, samples};
@@ -643,26 +630,35 @@ void to_float(const std::byte* source, std::size_t frames, std::byte* left, std:
             store_words(right + i * OutputBytes, encode_float_words<FromFloat, SourceBytes, OutputBytes, BigEndian>(samples.right));
         }
     }
-    const auto convert_sample = [](std::byte* destination, const std::byte* input) {
+    const auto encode_sample = [](const std::byte* input) noexcept {
         std::uint32_t sample;
         if constexpr (SourceBytes == 2) {
             sample = std::uint32_t{load_le<std::uint16_t>(input)} << 16;
         } else if constexpr (SourceBytes == 3) {
-            sample = (std::uint32_t{load_le<std::uint16_t>(input)} << 8) | (std::uint32_t{static_cast<std::uint8_t>(input[2])} << 24);
+            sample = load_le_u24(input) << 8;
         } else {
             sample = load_le<std::uint32_t>(input);
         }
-        const auto bits = encode_float_sample<FromFloat, OutputBytes>(sample);
+        return encode_float_sample<FromFloat, OutputBytes>(sample);
+    };
+    const auto store_scalar = [](std::byte* destination, std::uint64_t bits) noexcept {
         if constexpr (OutputBytes == 4) {
             store_sample<4, BigEndian>(destination, static_cast<std::uint32_t>(bits));
         } else {
             store_le(destination, BigEndian ? std::byteswap(bits) : bits);
         }
     };
-    for (; i < frames; ++i) {
-        const auto* frame = source + i * frame_bytes;
-        convert_sample(left + i * OutputBytes, frame);
-        convert_sample(right + i * OutputBytes, frame + (Mono ? 0 : SourceBytes));
+    const auto tail_frame = [&](std::size_t index) noexcept {
+        const auto* frame = source + index * frame_bytes;
+        const auto l = encode_sample(frame);
+        const auto r = Mono ? l : encode_sample(frame + SourceBytes);
+        store_scalar(left + index * OutputBytes, l);
+        store_scalar(right + index * OutputBytes, r);
+    };
+    if constexpr (FromFloat) {
+        if ((frames & 1) != 0) { tail_frame(i); }
+    } else {
+        for (auto n = frames & 3; n != 0; --n, ++i) { tail_frame(i); }
     }
 }
 
@@ -679,7 +675,10 @@ PlanarConvertFn float_converter(const SampleFormat& source) noexcept
     }
     if (source == int16_le) { return to_float<Mono, 2, false, OutputBytes, BigEndian>; }
     if (source == int24_le) { return to_float<Mono, 3, false, OutputBytes, BigEndian>; }
-    if (source == int24_in32_le || source == int32_le) { return to_float<Mono, 4, false, OutputBytes, BigEndian>; }
+    if (source == int24_in32_le) { return to_float<Mono, 4, false, OutputBytes, BigEndian>; }
+    if constexpr (OutputBytes == 8) {
+        if (source == int32_le) { return to_float<Mono, 4, false, 8, BigEndian>; }
+    }
     return nullptr;
 }
 
@@ -714,41 +713,36 @@ PlanarConvertFn integer_converter(const SampleFormat& source, const SampleFormat
     }
 }
 
+template<bool Mono, bool BigEndian>
+PlanarConvertFn select_converter(const SampleFormat& source, const SampleFormat& output) noexcept
+{
+    return output.kind == SampleKind::floating_point
+        ? float_converter<Mono, BigEndian>(source, output)
+        : integer_converter<Mono, BigEndian>(source, output);
+}
+
 } // namespace
 
 std::optional<PlanarConverter> find_planar_converter(const StreamFormat& source, const SampleFormat& output) noexcept
 {
-    const bool integer_source = source.sample == int16_le || source.sample == int24_le ||
-        source.sample == int24_in32_le || source.sample == int32_le;
-    if ((!integer_source && source.sample != float32_le) || (source.channels != 1 && source.channels != 2) ||
-        (output.byte_order != std::endian::little && output.byte_order != std::endian::big)) {
+    const bool valid_float = output.kind == SampleKind::floating_point && output.alignment == BitAlignment::msb &&
+        ((output.bytes() == 4 && output.valid_bits == 32) || (output.bytes() == 8 && output.valid_bits == 64));
+    const bool valid_integer = output.kind == SampleKind::integer &&
+        ((output.alignment == BitAlignment::msb &&
+             ((output.bytes() == 2 && output.valid_bits == 16) ||
+              (output.bytes() == 3 && output.valid_bits == 24) ||
+              (output.bytes() == 4 && output.valid_bits == 32))) ||
+         (output.bytes() == 4 && output.alignment == BitAlignment::lsb &&
+             (output.valid_bits == 16 || output.valid_bits == 18 || output.valid_bits == 20 || output.valid_bits == 24)));
+    if ((source.channels != 1 && source.channels != 2) ||
+        (output.byte_order != std::endian::little && output.byte_order != std::endian::big) ||
+        (!valid_float && !valid_integer)) {
         return std::nullopt;
     }
     const bool mono = source.channels == 1;
-    if (output.kind == SampleKind::floating_point) {
-        if (output.alignment != BitAlignment::msb ||
-            !((output.bytes() == 4 && output.valid_bits == 32) || (output.bytes() == 8 && output.valid_bits == 64)) ||
-            (output.bytes() == 4 && source.sample == int32_le)) {
-            return std::nullopt;
-        }
-        const auto convert = output.byte_order == std::endian::big
-            ? (mono ? float_converter<true, true>(source.sample, output) : float_converter<false, true>(source.sample, output))
-            : (mono ? float_converter<true, false>(source.sample, output) : float_converter<false, false>(source.sample, output));
-        if (!convert) { return std::nullopt; }
-        return PlanarConverter{convert, source, output};
-    }
-    const bool full_width = output.alignment == BitAlignment::msb &&
-        ((output.bytes() == 2 && output.valid_bits == 16) || (output.bytes() == 3 && output.valid_bits == 24) ||
-            (output.bytes() == 4 && output.valid_bits == 32));
-    const bool low_bits = output.bytes() == 4 && output.alignment == BitAlignment::lsb &&
-        (output.valid_bits == 16 || output.valid_bits == 18 || output.valid_bits == 20 || output.valid_bits == 24);
-    if (!integer_source || output.kind != SampleKind::integer ||
-        (!full_width && !low_bits) || output.valid_bits < source.sample.valid_bits) {
-        return std::nullopt;
-    }
     const auto convert = output.byte_order == std::endian::big
-        ? (mono ? integer_converter<true, true>(source.sample, output) : integer_converter<false, true>(source.sample, output))
-        : (mono ? integer_converter<true, false>(source.sample, output) : integer_converter<false, false>(source.sample, output));
+        ? (mono ? select_converter<true, true>(source.sample, output) : select_converter<false, true>(source.sample, output))
+        : (mono ? select_converter<true, false>(source.sample, output) : select_converter<false, false>(source.sample, output));
     if (!convert) { return std::nullopt; }
     return PlanarConverter{convert, source, output};
 }
@@ -769,7 +763,8 @@ void convert_into(const PlanarConverter& converter, const std::byte* source, std
     const auto first = target.first_frame;
     auto* left = target.left;
     auto* right = target.right;
-    target = target.advanced(frames);
+    target.first_frame += frames;
+    target.frames -= frames;
     if (stride == block_frames * output_bytes) {
         // Adjacent slots are one dense plane: preserve SIMD groups across the
         // logical block boundaries and invoke the kernel once for this read.
@@ -783,20 +778,21 @@ void convert_into(const PlanarConverter& converter, const std::byte* source, std
     // the count before the call leaves no more values live across it than the
     // nonvolatile registers can hold.
     const auto block_start = first / block_frames * stride;
-    auto in_block = first % block_frames;
+    const auto in_block = first % block_frames;
+    auto in_block_bytes = in_block * output_bytes;
     left += block_start;
     right += block_start;
     for (auto count = std::min(frames, block_frames - in_block);; count = std::min(frames, block_frames)) {
         const auto* const next = source + count * source_frame_bytes;
         frames -= count;
-        kernel(source, count, left + in_block * output_bytes, right + in_block * output_bytes);
+        kernel(source, count, left + in_block_bytes, right + in_block_bytes);
         if (frames == 0) {
             return;
         }
         source = next;
         left += stride;
         right += stride;
-        in_block = 0;
+        in_block_bytes = 0;
     }
 }
 
