@@ -1,13 +1,12 @@
 #include "suites/suites.h"
+#include "framework/supervisor.h"
 #include "framework/test_suite.h"
 #include "fixtures/ui_desktop_guard.h"
 #include "wavplay/core/win32.h"
 #include "wavplay/ui/single_instance.h"
 
-#include <array>
 #include <atomic>
 #include <chrono>
-#include <cstdint>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -29,7 +28,6 @@ struct ChildReport {
     LONG ready{};
     LONG iconic{};
     LONG visible{};
-    LONG64 window{};
 };
 struct Reports { ChildReport child[child_count]; };
 struct UnmapReports { void operator()(Reports* value) const noexcept { (void)UnmapViewOfFile(value); } };
@@ -42,6 +40,11 @@ std::wstring report_name(std::wstring_view scope, std::wstring_view suffix)
 LONG read(LONG& value) { return InterlockedCompareExchange(&value, 0, 0); }
 void write(LONG& value, LONG result) { (void)InterlockedExchange(&value, result); }
 
+DWORD wait_handle(HANDLE handle, std::chrono::milliseconds timeout)
+{
+    return WaitForSingleObject(handle, static_cast<DWORD>(timeout.count()));
+}
+
 void await(auto predicate)
 {
     const auto deadline = std::chrono::steady_clock::now() + hang_budget(5s);
@@ -49,15 +52,6 @@ void await(auto predicate)
         if (std::chrono::steady_clock::now() >= deadline) { fail("Single-instance child did not reach its checkpoint"); }
         Sleep(1);
     }
-}
-
-std::wstring executable_path()
-{
-    std::wstring path(32768, L'\0');
-    const auto length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (!length || length >= path.size()) { wavplay::core::throw_last_error("GetModuleFileNameW(instance test)"); }
-    path.resize(length);
-    return path;
 }
 
 struct Fixture {
@@ -94,7 +88,7 @@ struct Fixture {
 
     HANDLE launch(unsigned index, std::wstring_view mode)
     {
-        const auto path = executable_path();
+        const auto path = own_executable_path();
         std::wstring command = L'"' + path + L"\" --single-instance-child " + scope + L' ' +
             std::to_wstring(index) + L' ' + std::wstring(mode);
         STARTUPINFOW startup{sizeof(startup)};
@@ -121,8 +115,7 @@ struct Fixture {
 
     void done(HANDLE process, DWORD expected = 0)
     {
-        expect("child exits within deadline", WaitForSingleObject(process, static_cast<DWORD>(hang_budget(5s).count())),
-            DWORD{WAIT_OBJECT_0});
+        expect("child exits within deadline", wait_handle(process, hang_budget(5s)), DWORD{WAIT_OBJECT_0});
         DWORD code{};
         expect_true("read child exit code", GetExitCodeProcess(process, &code) != FALSE);
         expect("child exit code", code, expected);
@@ -156,7 +149,7 @@ struct ChildWindow {
                 (void)DestroyWindow(window);
                 self->window = nullptr;
                 write(self->report.ready, 2);
-                (void)WaitForSingleObject(self->closing_gate, static_cast<DWORD>(hang_budget(5s).count()));
+                (void)wait_handle(self->closing_gate, hang_budget(5s));
                 return 0;
             }
             return 1;
@@ -176,7 +169,6 @@ struct ChildWindow {
         if (!window) { wavplay::core::throw_last_error("CreateWindowExW(instance tests)"); }
         if (minimized) { (void)ShowWindow(window, SW_SHOWMINNOACTIVE); }
         instance.attach(window);
-        InterlockedExchange64(&report.window, static_cast<LONG64>(reinterpret_cast<std::uintptr_t>(window)));
         write(report.iconic, IsIconic(window) ? 1 : 0);
         write(report.ready, 1);
     }
@@ -341,7 +333,7 @@ int wavplay_test::run_single_instance_child(std::span<wchar_t* const> operands)
             return value;
         };
         const auto start = event(L".start"), attach = event(L".attach"), finish = event(L".finish");
-        if (WaitForSingleObject(start.get(), static_cast<DWORD>(hang_budget(10s).count())) != WAIT_OBJECT_0) { return 2; }
+        if (wait_handle(start.get(), hang_budget(10s)) != WAIT_OBJECT_0) { return 2; }
         SingleInstance instance(scope);
         if (!instance.acquire_or_activate(mode == L"short" ? 150ms : hang_budget(5s))) {
             write(report.role, 2);
@@ -349,9 +341,9 @@ int wavplay_test::run_single_instance_child(std::span<wchar_t* const> operands)
         }
         write(report.role, 1);
         if (mode == L"unready") {
-            return WaitForSingleObject(finish.get(), static_cast<DWORD>(hang_budget(10s).count())) == WAIT_OBJECT_0 ? 0 : 2;
+            return wait_handle(finish.get(), hang_budget(10s)) == WAIT_OBJECT_0 ? 0 : 2;
         }
-        if (WaitForSingleObject(attach.get(), static_cast<DWORD>(hang_budget(10s).count())) != WAIT_OBJECT_0) { return 2; }
+        if (wait_handle(attach.get(), hang_budget(10s)) != WAIT_OBJECT_0) { return 2; }
         ChildWindow window{instance, report};
         if (mode == L"close-during-activation") { window.closing_gate = finish.get(); }
         window.create(mode == L"minimized");
@@ -360,7 +352,7 @@ int wavplay_test::run_single_instance_child(std::span<wchar_t* const> operands)
             write(report.ready, 2);
         }
         if (mode == L"hung") {
-            return WaitForSingleObject(finish.get(), static_cast<DWORD>(hang_budget(10s).count())) == WAIT_OBJECT_0 ? 0 : 2;
+            return wait_handle(finish.get(), hang_budget(10s)) == WAIT_OBJECT_0 ? 0 : 2;
         }
         pump_until(finish.get());
         return 0;

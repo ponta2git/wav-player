@@ -4,11 +4,11 @@
 #include "wavplay/media/wav_reader.h"
 #include "wavplay/playback/playback_signal.h"
 #include "diagnostics/audition.h"
+#include "doubles/registered_driver.h"
 #include "fixtures/call_gate.h"
 #include "fixtures/playback_fixture.h"
+#include "fixtures/ring_fixture.h"
 #include "framework/supervisor.h"
-
-#include <objbase.h>
 
 #include <algorithm>
 #include <array>
@@ -39,120 +39,63 @@ using wavplay::control::PlaybackSnapshot;
 using wavplay::control::PlaybackState;
 using wavplay::playback::PlaybackResult;
 
-constexpr wchar_t selected_text[] = L"{76543210-89AB-CDEF-8123-456789ABCDEF}";
+std::string general_ini()
+{
+    return "[General]\nSelectedDevice=" + std::string(selected_clsid_narrow) + "\n";
+}
 
-// The caller owns the fixture and passes activation() to the controller, whose
-// new STA activates it once. Capture data is read only after an idle snapshot or after join().
-class ControllerDriver final : public MockAsio {
-public:
-    static constexpr long block = 48;
-    unsigned activations{}, inits{}, releases{}, references{}, overload_queries{};
-    DWORD owner_thread{};
-    HWND owner_window{};
-    bool bad_lifetime{}, initialized{}, fail_init{}, refuse_restore{}, notify_rate_changes{};
-    std::function<void()> on_init, on_release, on_future;
-    std::vector<std::vector<Block>> captures;
+std::string device_ini(std::string_view body)
+{
+    return "[Device." + std::string(selected_clsid_narrow) + "]\n" + std::string(body);
+}
 
-    explicit ControllerDriver(bool packed24 = false, long frames = block)
-    {
-        buffer_size = {frames, frames, frames, 0};
-        next_width = frames;
-        latency = next_latency = 73;
-        left_type = right_type = next_left_type = next_right_type = packed24 ? ASIOSTInt24LSB : ASIOSTInt16LSB;
-    }
+struct ControllerOptions {
+    CLSID clsid{selected};
+    std::wstring path{};
+    wavplay::asio::DeviceSettings settings{.start_silence = 0ms};
+    wavplay::control::ChangeListener listener{};
+    std::wstring settings_path{};
+    std::wstring playlist_path{};
+};
 
-    ULONG STDMETHODCALLTYPE AddRef() override { return ++references; }
-    ULONG STDMETHODCALLTYPE Release() override
-    {
-        note_owner();
-        bad_lifetime |= references != 1 || !IsWindow(owner_window);
-        if (on_release) {
-            on_release();
-        }
-        ++releases;
-        initialized = false;
-        return --references;
-    }
-    ASIOBool init(void* window) override
-    {
-        note_owner();
-        ++inits;
-        owner_window = static_cast<HWND>(window);
-        bad_lifetime |= !IsWindow(owner_window) || GetWindowThreadProcessId(owner_window, nullptr) != owner_thread;
-        if (on_init) {
-            on_init();
-        }
-        initialized = !fail_init;
-        return initialized ? ASIOTrue : ASIOFalse;
-    }
-    ASIOError future(long, void*) override
-    {
-        note_owner();
-        ++overload_queries;
-        if (on_future) { on_future(); }
-        return ASE_NotPresent;
-    }
-    ASIOError start() override
-    {
-        const std::lock_guard lock(clock_gate_);
-        started = std::promise<void>{};
-        return MockAsio::start();
-    }
-    ASIOError stop() override
-    {
-        const std::lock_guard lock(clock_gate_);
-        const auto result = MockAsio::stop();
-        if (result == ASE_OK) {
-            captures.push_back(submitted);
-        }
-        return result;
-    }
-    ASIOError setSampleRate(ASIOSampleRate rate) override
-    {
-        if (refuse_restore && rate == 44100) {
-            note_owner();
-            set_rates.push_back(rate);
-            return ASE_HWMalfunction;
-        }
-        const auto result = MockAsio::setSampleRate(rate);
-        if (result == ASE_OK && notify_rate_changes && rate_notification) {
-            rate_notification(rate);
-        }
-        return result;
-    }
-    void pulse()
-    {
-        const std::lock_guard lock(clock_gate_);
-        MockAsio::tick();
-    }
-    void check_closed() const
-    {
-        expect("controller releases driver references", references, 0);
-        expect("controller releases every activation", releases, activations);
-        expect("all driver calls and the owner window stay on the STA", static_cast<int>(bad_lifetime), 0);
-        expect("controller worker is separate from submitter", static_cast<int>(owner_thread != GetCurrentThreadId()), 1);
-        expect("controller destroys its owner window after release", IsWindow(owner_window), FALSE);
-    }
+PlaybackController make_controller(ControllerDriver& driver, ControllerOptions options = {})
+{
+    return PlaybackController(options.clsid, std::move(options.path), driver.activation(), options.settings,
+        options.listener, std::move(options.settings_path), std::move(options.playlist_path));
+}
 
-protected:
-    void check_entry(Call) override
-    {
-        note_owner();
-        bad_lifetime |= !initialized || references != 1;
-    }
+void block_once(ControllerDriver& driver, MockAsio::Call target, CallGate& gate)
+{
+    driver.on_call = [target, &gate, blocked = false](MockAsio::Call call) mutable {
+        if (call == target && !std::exchange(blocked, true)) { gate.block(); }
+    };
+}
 
-    IASIO* activated(const CLSID& clsid) override
-    {
-        owner_thread = GetCurrentThreadId();
-        bad_lifetime |= !in_sta() || references != 0 || !IsEqualCLSID(clsid, selected);
-        ++activations;
-        AddRef();
-        return this;
-    }
+void pulse_and_wake(ControllerDriver& driver, unsigned count)
+{
+    for (unsigned index = 0; index < count; ++index) { driver.pulse(); }
+    wavplay::playback::wake_playback_control();
+}
 
-private:
-    std::mutex clock_gate_;
-    void note_owner() { bad_lifetime |= !in_sta() || GetCurrentThreadId() != owner_thread; }
+struct ListenerCounter {
+    std::atomic<std::uint64_t> changes{}, progress{}, last_change{}, last_progress{};
+
+    static void changed(void* context, std::uint64_t revision) noexcept
+    {
+        auto& self = *static_cast<ListenerCounter*>(context);
+        self.changes.fetch_add(1, std::memory_order_relaxed);
+        self.last_change.store(revision, std::memory_order_relaxed);
+    }
+    static void progressed(void* context, std::uint64_t revision) noexcept
+    {
+        auto& self = *static_cast<ListenerCounter*>(context);
+        self.progress.fetch_add(1, std::memory_order_relaxed);
+        self.last_progress.store(revision, std::memory_order_relaxed);
+    }
+    wavplay::control::ChangeListener listener(bool with_progress = false) noexcept
+    {
+        return {changed, this, with_progress ? progressed : nullptr};
+    }
 };
 
 class StaMessageProbe {
@@ -234,10 +177,10 @@ PlaybackSnapshot await(PlaybackController& controller, auto ready, ControllerDri
             driver->pulse();
         }
         auto next = controller.wait_for_change(state.revision, 1ms);
-        expect("controller revisions do not regress", static_cast<int>(next.revision >= state.revision), 1);
-        expect("controller accepted receipts do not regress", static_cast<int>(next.accepted >= state.accepted), 1);
-        expect("controller settled receipts do not regress", static_cast<int>(next.settled >= state.settled), 1);
-        expect("controller cannot settle an unaccepted command", static_cast<int>(next.settled <= next.accepted), 1);
+        expect_true("controller revisions do not regress", next.revision >= state.revision);
+        expect_true("controller accepted receipts do not regress", next.accepted >= state.accepted);
+        expect_true("controller settled receipts do not regress", next.settled >= state.settled);
+        expect_true("controller cannot settle an unaccepted command", next.settled <= next.accepted);
         state = std::move(next);
     }
     return state;
@@ -248,16 +191,28 @@ PlaybackSnapshot state_is(PlaybackController& controller, PlaybackState wanted, 
     return await(controller, [wanted](const auto& state) { return state.state == wanted; }, driver);
 }
 
+PlaybackSnapshot await_playlist_completed(PlaybackController& controller, ControllerDriver& driver)
+{
+    return await(controller, [](const auto& state) {
+        return state.state == PlaybackState::stopped && state.result == PlaybackResult::completed;
+    }, &driver);
+}
+
 std::uint64_t send(PlaybackController& controller, PlaybackCommand command)
 {
     const auto receipt = controller.submit(command);
-    expect("controller accepts command", static_cast<int>(receipt != 0), 1);
+    expect_true("controller accepts command", receipt != 0);
     return receipt;
 }
 
 PlaybackSnapshot settle(PlaybackController& controller, std::uint64_t receipt, ControllerDriver* driver = nullptr)
 {
     return await(controller, [receipt](const auto& state) { return state.settled >= receipt; }, driver);
+}
+
+PlaybackSnapshot perform(PlaybackController& controller, PlaybackCommand command, ControllerDriver* driver = nullptr)
+{
+    return settle(controller, send(controller, command), driver);
 }
 
 PlaybackSnapshot close(PlaybackController& controller)
@@ -302,15 +257,12 @@ void test_settings_read_once()
 {
     TempFile audio, configuration;
     const auto path = audio.write(wave({pcm16(2, 48000), pcm16_ramp(2, 4099, 0x1234)}));
-    const auto write_settings = [&](std::string_view values) {
-        const auto text = std::string("[Device.{76543210-89AB-CDEF-8123-456789ABCDEF}]\n") + std::string(values);
-        return configuration.write(Bytes(text.begin(), text.end()));
-    };
+    const auto write_settings = [&](std::string_view values) { return configuration.write_text(device_ini(values)); };
     const auto settings_path = write_settings("BufferSize=96\nStartSilence=7\n");
     {
         ControllerDriver driver;
         driver.buffer_size = {48, 192, 48, 48};
-        PlaybackController controller(selected, path, driver.activation(), {.start_silence = 0ms}, {}, settings_path);
+        auto controller = make_controller(driver, {.path = path, .settings_path = settings_path});
         const auto initialized = state_is(controller, PlaybackState::stopped);
         expect_true("configuration is confirmed before stopped", initialized.settings_loaded);
         expect("configured frames are visible before allocation", initialized.requested_buffer_frames, 96);
@@ -318,11 +270,11 @@ void test_settings_read_once()
         expect_true("startup does not invent buffer capabilities", !initialized.diagnostics.buffer_capabilities[0]);
         write_settings("BufferSize=48\nStartSilence=0\n");
         for (unsigned run = 0; run < 2; ++run) {
-            const auto playing = settle(controller, send(controller, PlaybackCommand::play));
+            const auto playing = perform(controller, PlaybackCommand::play);
             expect("configuration is not reread on Play", playing.diagnostics.segments[0].value().buffer_frames, 96);
             expect("silence is retained and rounded to complete blocks",
                 playing.diagnostics.segments[0].value().start_silence_blocks, 4);
-            (void)settle(controller, send(controller, PlaybackCommand::stop));
+            (void)perform(controller, PlaybackCommand::stop);
             if (run == 0) {
                 driver.message_notification(kAsioResetRequest, 0, nullptr, nullptr);
                 const auto recovered = await(controller, [](const auto& state) {
@@ -339,10 +291,10 @@ void test_settings_read_once()
     {
         ControllerDriver driver;
         driver.buffer_size = {48, 192, 48, 48};
-        PlaybackController controller(selected, path, driver.activation(), {}, {}, settings_path);
+        auto controller = make_controller(driver, {.path = path, .settings = {}, .settings_path = settings_path});
         const auto initialized = state_is(controller, PlaybackState::stopped);
         expect("new controller observes the edited file", initialized.requested_buffer_frames, 48);
-        const auto playing = settle(controller, send(controller, PlaybackCommand::play));
+        const auto playing = perform(controller, PlaybackCommand::play);
         expect("new launch uses edited width", playing.diagnostics.segments[0].value().buffer_frames, 48);
         expect("explicit zero overrides default silence", playing.diagnostics.segments[0].value().start_silence_blocks, 0);
         (void)close(controller);
@@ -352,33 +304,15 @@ void test_settings_read_once()
         write_settings("FutureKey=not-supported\n");
         ControllerDriver driver;
         driver.buffer_size = {48, 192, 48, 48};
-        PlaybackController controller(selected, path, driver.activation(), {.start_silence = 11ms, .buffer_frames = 144}, {}, settings_path);
+        auto controller = make_controller(driver,
+            {.path = path, .settings = {.start_silence = 11ms, .buffer_frames = 144}, .settings_path = settings_path});
         (void)state_is(controller, PlaybackState::stopped);
-        const auto playing = settle(controller, send(controller, PlaybackCommand::play));
+        const auto playing = perform(controller, PlaybackCommand::play);
         expect("unspecified width retains injected settings", playing.diagnostics.segments[0].value().buffer_frames, 144);
         expect("unspecified silence retains injected settings", playing.diagnostics.segments[0].value().start_silence_blocks, 4);
         (void)close(controller);
         driver.check_closed();
     }
-}
-
-const wchar_t* write_playlist(TempFile& list, std::initializer_list<std::wstring_view> paths,
-    std::string_view prefix = {})
-{
-    Bytes bytes(prefix.begin(), prefix.end());
-    for (const auto path : paths) {
-        const auto length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path.data(),
-            static_cast<int>(path.size()), nullptr, 0, nullptr, nullptr);
-        if (!length) { throw std::runtime_error("Cannot encode test playlist"); }
-        const auto offset = bytes.size();
-        bytes.resize(offset + static_cast<std::size_t>(length));
-        if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, path.data(), static_cast<int>(path.size()),
-            reinterpret_cast<char*>(bytes.data() + offset), length, nullptr, nullptr)) {
-            throw std::runtime_error("Cannot encode test playlist");
-        }
-        bytes.push_back('\n');
-    }
-    return list.write(bytes);
 }
 
 void test_playlist_snapshot_and_completion()
@@ -388,9 +322,9 @@ void test_playlist_snapshot_and_completion()
     const auto ap = first.write(wave({pcm16(2, 48000), a}));
     const auto bp = second.write(wave({pcm16(2, 48000), b}));
     const auto cp = third.write(wave({pcm16(2, 48000), c}));
-    const auto list_path = write_playlist(list, {ap, bp, cp, ap}, "# playlist\nrelative.wav\n\n");
+    const auto list_path = list.write_playlist({ap, bp, cp, ap}, "# playlist\nrelative.wav\n\n");
     ControllerDriver driver;
-    PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms}, {}, {}, list_path);
+    auto controller = make_controller(driver, {.playlist_path = list_path});
     const auto initial = state_is(controller, PlaybackState::stopped);
     // No player exists yet: the controller's list, its published state and this
     // snapshot own the list. The idle worker copies no snapshot of its own.
@@ -401,11 +335,9 @@ void test_playlist_snapshot_and_completion()
     expect("an unselected playlist has no invented time base", initial.sample_rate, 0);
     expect("out-of-range selection rejected", controller.select_track(4), 0);
     list.write(Bytes{0xff}); // Neither Play nor repeated snapshots may reload it.
-    const auto started = settle(controller, send(controller, PlaybackCommand::play));
+    const auto started = perform(controller, PlaybackCommand::play);
     expect_true("Play selects a current item", started.selected_index.has_value());
-    const auto done = await(controller, [](const auto& state) {
-        return state.state == PlaybackState::stopped && state.result == PlaybackResult::completed;
-    }, &driver);
+    const auto done = await_playlist_completed(controller, driver);
     expect_true("completion follows the last duplicate item", done.current_index == 3 && done.selected_index == 3);
     expect("position is relative to final track", done.position_frames, 3);
     expect_true("snapshots share one immutable list", done.playlist == initial.playlist);
@@ -415,7 +347,7 @@ void test_playlist_snapshot_and_completion()
     expected.append_range(c.payload);
     expected.append_range(a.payload);
     check_capture(driver.captures.at(0), expected, 0, 18, false);
-    const auto stopped = settle(controller, send(controller, PlaybackCommand::stop));
+    const auto stopped = perform(controller, PlaybackCommand::stop);
     expect_true("Stop preserves last selection", stopped.selected_index == 3);
     expect("Stop at EOF resets track position", stopped.position_frames, 0);
     // Three more snapshots (started, done, stopped) and the idle player, which
@@ -433,19 +365,17 @@ void test_submitted_time_and_transport()
     const auto path = file.write(wave({pcm16(2, rate), pcm16_ramp(2, frames)}));
     ControllerDriver driver(false, 480);
     driver.preroll_switches = 0;
-    PlaybackController controller(selected, path, driver.activation(), {.start_silence = 100ms});
+    auto controller = make_controller(driver, {.path = path, .settings = {.start_silence = 100ms}});
     const auto initial = state_is(controller, PlaybackState::stopped);
     expect("idle duration uses WAV frames", initial.frame_count, frames);
     expect("idle duration has the WAV rate", initial.sample_rate, rate);
-    const auto started = settle(controller, send(controller, PlaybackCommand::play));
+    const auto started = perform(controller, PlaybackCommand::play);
     expect("prefilled start silence has no elapsed PCM", started.position_frames, 0);
-    for (unsigned index = 0; index < 9; ++index) { driver.pulse(); }
-    wavplay::playback::wake_playback_control();
+    pulse_and_wake(driver, 9);
     const auto silent = controller.wait_for_change(started.revision, 20ms);
     expect("start silence does not publish time progress", silent.revision, started.revision);
     expect("start silence stays at zero", silent.position_frames, 0);
-    for (unsigned index = 0; index < 100; ++index) { driver.pulse(); }
-    wavplay::playback::wake_playback_control();
+    pulse_and_wake(driver, 100);
     const auto progressed = await(controller, [](const auto& state) { return state.position_frames >= rate; });
     expect("elapsed time follows submitted PCM, not elapsed wall time", progressed.position_frames, rate);
     expect("progress keeps the selected track's total", progressed.frame_count, frames);
@@ -453,13 +383,13 @@ void test_submitted_time_and_transport()
     wavplay::playback::wake_playback_control();
     const auto unchanged = controller.wait_for_change(progressed.revision, 20ms);
     expect("unchanged seconds do not create state notifications", unchanged.revision, progressed.revision);
-    const auto paused = settle(controller, send(controller, PlaybackCommand::pause), &driver);
+    const auto paused = perform(controller, PlaybackCommand::pause, &driver);
     expect_true("Pause retains the confirmed submitted position", paused.position_frames >= progressed.position_frames);
     const auto held = controller.wait_for_change(paused.revision, 20ms);
     expect("Pause does not advance time", held.position_frames, paused.position_frames);
-    const auto resumed = settle(controller, send(controller, PlaybackCommand::play));
+    const auto resumed = perform(controller, PlaybackCommand::play);
     expect("resume silence retains the paused time", resumed.position_frames, paused.position_frames);
-    const auto stopped = settle(controller, send(controller, PlaybackCommand::stop));
+    const auto stopped = perform(controller, PlaybackCommand::stop);
     expect("Stop rewinds elapsed time", stopped.position_frames, 0);
     expect("Stop preserves the total and its rate", stopped.frame_count, frames);
     expect("Stop keeps the WAV time base", stopped.sample_rate, rate);
@@ -476,9 +406,9 @@ void test_time_refresh_preserves_long_block_watchdog()
     // deadline. Time must refresh before it, without resetting that deadline.
     ControllerDriver driver(false, rate / 2);
     driver.preroll_switches = 0;
-    PlaybackController controller(selected, path, driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver, {.path = path});
     (void)state_is(controller, PlaybackState::stopped);
-    const auto started = settle(controller, send(controller, PlaybackCommand::play));
+    const auto started = perform(controller, PlaybackCommand::play);
     expect("one half-second block is prefilled", started.position_frames, rate / 2);
     for (unsigned index = 0; index < 3; ++index) { driver.pulse(); }
     // No control wake or further callbacks: the control wait must publish PCM
@@ -504,8 +434,7 @@ void test_idle_selection_publication()
     driver.on_call = [&](MockAsio::Call call) {
         if (call == MockAsio::Call::start) { starting.block(); }
     };
-    PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms}, {}, {},
-        write_playlist(list, {ap, bp}));
+    auto controller = make_controller(driver, {.playlist_path = list.write_playlist({ap, bp})});
     ReleaseGate release_start{starting};
     (void)state_is(controller, PlaybackState::stopped);
     for (std::size_t index = 0; index < rates.size(); ++index) {
@@ -552,32 +481,31 @@ void test_playlist_selection_and_pause()
     const auto bp = second.write(wave({pcm16(2, 48000), b}));
     const auto cp = third.write(wave({pcm16(2, 48000), c}));
     ControllerDriver driver;
-    PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms}, {}, {},
-        write_playlist(list, {ap, bp, cp}));
+    auto controller = make_controller(driver, {.playlist_path = list.write_playlist({ap, bp, cp})});
     (void)state_is(controller, PlaybackState::stopped);
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     for (unsigned index = 0; index < 5; ++index) { driver.pulse(); }
-    const auto paused = settle(controller, send(controller, PlaybackCommand::pause), &driver);
+    const auto paused = perform(controller, PlaybackCommand::pause, &driver);
     expect_true("pause across boundary selects second track", paused.current_index == 1 && paused.selected_index == 1);
     expect_true("pause retains a position inside second track", paused.position_frames > 0 && paused.position_frames < 4099);
-    const auto resumed = settle(controller, send(controller, PlaybackCommand::play));
+    const auto resumed = perform(controller, PlaybackCommand::play);
     expect_true("resume stays on second track", resumed.current_index == 1);
     const auto chosen = settle(controller, controller.select_track(2));
     expect_true("click changes selection while current track keeps playing",
         chosen.selected_index == 2 && chosen.current_index == 1 && chosen.state == PlaybackState::playing);
     expect("click does not restart ASIO", driver.starts, 2);
-    const auto stopped = settle(controller, send(controller, PlaybackCommand::stop));
+    const auto stopped = perform(controller, PlaybackCommand::stop);
     expect_true("Stop keeps a manually selected item", stopped.selected_index == 2);
     expect_true("Stop makes selected metadata current", stopped.current_index == 2);
     expect("Stop displays the selected item's length", stopped.frame_count, 193);
     expect("Stop resets the selected item's displayed position", stopped.position_frames, 0);
     expect("Stop retains the selected WAV rate", stopped.sample_rate, 48000);
-    const auto restarted = settle(controller, send(controller, PlaybackCommand::play));
+    const auto restarted = perform(controller, PlaybackCommand::play);
     expect_true("Play after Stop starts the selected item", restarted.current_index == 2);
     const auto chosen_play = settle(controller, controller.select_track(1, true));
     expect_true("explicit selection playback restarts the requested item", chosen_play.current_index == 1);
     expect("explicit selection playback waits for teardown", driver.starts, 4);
-    (void)settle(controller, send(controller, PlaybackCommand::stop));
+    (void)perform(controller, PlaybackCommand::stop);
     (void)close(controller);
     driver.check_closed();
 }
@@ -612,8 +540,7 @@ void test_playlist_refusal_and_reselection()
                 if (call == MockAsio::Call::stop) { driver.can_rate_result = ASE_NoClock; }
             };
         }
-        PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms}, {}, {},
-            write_playlist(list, {ap, bp, cp}));
+        auto controller = make_controller(driver, {.playlist_path = list.write_playlist({ap, bp, cp})});
         (void)state_is(controller, PlaybackState::stopped);
         (void)send(controller, PlaybackCommand::play);
         const auto refused = await(controller, [](const auto& state) {
@@ -635,9 +562,7 @@ void test_playlist_refusal_and_reselection()
         driver.can_rate_result = ASE_OK;
         const auto playing = settle(controller, controller.select_track(2, true));
         expect_true("another selection clears the refusal", playing.current_index == 2 && !playing.track_error);
-        (void)await(controller, [](const auto& state) {
-            return state.state == PlaybackState::stopped && state.result == PlaybackResult::completed;
-        }, &driver);
+        (void)await_playlist_completed(controller, driver);
         check_capture(driver.captures.at(1), c.payload, 0, 9, false);
         expect_true("recovered playlist closes cleanly", !close(controller).faulted());
         driver.check_closed();
@@ -664,8 +589,10 @@ void test_playlist_refusal_reasons()
             driver.buffer_size = {16, 2048, 512, -1};
         }
         const bool only_refused = refusal == Case::width_at_96k;
-        PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms, .buffer_frames = 8},
-            {}, {}, only_refused ? write_playlist(list, {bp}) : write_playlist(list, {ap, bp}));
+        auto controller = make_controller(driver, {
+            .settings = {.start_silence = 0ms, .buffer_frames = 8},
+            .playlist_path = only_refused ? list.write_playlist({bp}) : list.write_playlist({ap, bp})
+        });
         (void)state_is(controller, PlaybackState::stopped);
         std::string expected;
         if (refusal == Case::open_failure) {
@@ -687,7 +614,7 @@ void test_playlist_refusal_reasons()
         }, &driver);
         const std::size_t index = only_refused ? 0 : 1;
         expect_true("the refused item is selected and current", refused.selected_index == index && refused.current_index == index);
-        expect("the refusal is a track refusal", static_cast<int>(refused.result), static_cast<int>(PlaybackResult::next_track_rejected));
+        expect("the refusal is a track refusal", refused.result, PlaybackResult::next_track_rejected);
         expect_true("a refusal with a reason is not a fault", !refused.faulted());
         const auto reason = refusal == Case::open_failure ? refusal_reason<std::runtime_error>(refused) :
             refusal_reason<std::invalid_argument>(refused);
@@ -695,9 +622,8 @@ void test_playlist_refusal_reasons()
         if (refusal == Case::open_failure) {
             // Play again without reselecting: TrackPlayer reopens the refused item
             // itself, and its failure is the reason, not the generic text.
-            const auto retried = settle(controller, send(controller, PlaybackCommand::play));
-            expect("a failed reopen is a track refusal", static_cast<int>(retried.result),
-                static_cast<int>(PlaybackResult::next_track_rejected));
+            const auto retried = perform(controller, PlaybackCommand::play);
+            expect("a failed reopen is a track refusal", retried.result, PlaybackResult::next_track_rejected);
             expect_true("a failed reopen keeps the item selected and stopped", retried.state == PlaybackState::stopped &&
                 retried.selected_index == index && retried.current_index == index && !retried.faulted());
             const auto again = refusal_reason<std::runtime_error>(retried);
@@ -718,17 +644,16 @@ void test_stop_refreshes_selected_time()
         const auto bp = next_rate.write(wave({pcm16(2, 44100), pcm16_ramp(2, 7)}));
         const auto cp = chosen.write(wave({pcm16(2, 96000), pcm16_ramp(2, 13)}));
         ControllerDriver driver;
-        PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms}, {}, {},
-            write_playlist(list, {ap, bp, cp}));
+        auto controller = make_controller(driver, {.playlist_path = list.write_playlist({ap, bp, cp})});
         (void)state_is(controller, PlaybackState::stopped);
-        (void)settle(controller, send(controller, PlaybackCommand::play));
+        (void)perform(controller, PlaybackCommand::play);
         // The next-rate boundary ends the prefetch run before this third file.
         // Selection while playing must not open it or disturb the playing time.
         if (corrupt_selection) { chosen.write(Bytes{'b', 'a', 'd'}); }
         const auto selected_state = settle(controller, controller.select_track(2));
         expect("a playing selection keeps the active track's duration", selected_state.frame_count, 4099);
         expect("a playing selection keeps the active track's rate", selected_state.sample_rate, 48000);
-        const auto stopped = settle(controller, send(controller, PlaybackCommand::stop));
+        const auto stopped = perform(controller, PlaybackCommand::stop);
         expect_true("Stop publishes the selected item", stopped.selected_index == 2 && stopped.current_index == 2);
         expect("the selected item's elapsed time starts at zero", stopped.position_frames, 0);
         expect("Stop does not start the selected rate", driver.starts, 1);
@@ -750,21 +675,21 @@ void test_empty_and_invalid_playlists()
     TempFile list;
     {
         ControllerDriver driver;
-        PlaybackController controller(selected, L"", driver.activation(), {}, {}, {},
-            write_playlist(list, {}, "# empty\nrelative.wav\n"));
+        auto controller = make_controller(driver,
+            {.settings = {}, .playlist_path = list.write_playlist({}, "# empty\nrelative.wav\n")});
         const auto initial = state_is(controller, PlaybackState::stopped);
         expect_true("empty playlist remains a usable stopped window", initial.playlist->empty() && !initial.faulted());
         expect("empty playlist excludes its invalid path", initial.excluded_count, 1);
         expect("empty playlist rejects Play", controller.submit(PlaybackCommand::play), 0);
         expect("empty playlist rejects selection", controller.select_track(0), 0);
-        (void)settle(controller, send(controller, PlaybackCommand::stop));
+        (void)perform(controller, PlaybackCommand::stop);
         (void)close(controller);
         expect("empty list never starts ASIO", driver.starts, 0);
         driver.check_closed();
     }
     {
         ControllerDriver driver;
-        PlaybackController controller(selected, L"", driver.activation(), {}, {}, {}, list.write(Bytes{0xff}));
+        auto controller = make_controller(driver, {.settings = {}, .playlist_path = list.write(Bytes{0xff})});
         const auto failed = state_is(controller, PlaybackState::failed);
         expect_true("invalid UTF-8 is a list error, not exclusions", failed.error && !failed.playlist);
         expect("invalid list does not initialize ASIO", driver.activations, 0);
@@ -778,10 +703,11 @@ enum class StartupStop { during_start, before_start, after_start };
 
 void test_playlist_selection_receipts_and_stop()
 {
+    TempFile first, second, list;
+    const auto ap = first.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
+    const auto bp = second.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 501)}));
+    const auto list_path = list.write_playlist({ap, bp});
     for (const auto stop_at : {StartupStop::during_start, StartupStop::before_start, StartupStop::after_start}) {
-        TempFile first, second, list;
-        const auto ap = first.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
-        const auto bp = second.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 501)}));
         ControllerDriver driver;
         CallGate creating, starting;
         bool created{}, started{};
@@ -789,8 +715,7 @@ void test_playlist_selection_receipts_and_stop()
             if (call == MockAsio::Call::create && !std::exchange(created, true)) { creating.block(); }
             if (call == MockAsio::Call::start && !std::exchange(started, true)) { starting.block(); }
         };
-        PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms}, {}, {},
-            write_playlist(list, {ap, bp}));
+        auto controller = make_controller(driver, {.playlist_path = list_path});
         ReleaseGate release_create{creating}, release_start{starting};
         (void)state_is(controller, PlaybackState::stopped);
         const auto play = send(controller, PlaybackCommand::play);
@@ -826,14 +751,10 @@ void test_playlist_selection_receipts_and_stop()
         driver.check_closed();
     }
     {
-        TempFile first, second, list;
-        const auto ap = first.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
-        const auto bp = second.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 501)}));
         ControllerDriver driver;
-        PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms}, {}, {},
-            write_playlist(list, {ap, bp}));
+        auto controller = make_controller(driver, {.playlist_path = list_path});
         (void)state_is(controller, PlaybackState::stopped);
-        (void)settle(controller, send(controller, PlaybackCommand::play));
+        (void)perform(controller, PlaybackCommand::play);
         const auto pause = send(controller, PlaybackCommand::pause);
         (void)state_is(controller, PlaybackState::pausing);
         (void)controller.select_track(1);
@@ -843,7 +764,7 @@ void test_playlist_selection_receipts_and_stop()
         expect_true("a selection during the pause drain is shown while pausing",
             selected_state.state == PlaybackState::pausing);
         expect_true("a selection cannot settle the unfinished Pause", selected_state.settled < pause);
-        const auto stopped = settle(controller, send(controller, PlaybackCommand::stop));
+        const auto stopped = perform(controller, PlaybackCommand::stop);
         expect_true("selection cannot hide Stop behind an unfinished pause drain",
             stopped.state == PlaybackState::stopped && stopped.selected_index == 1);
         expect("pause-selection-Stop requires no further audio callbacks", driver.starts, 1);
@@ -866,8 +787,8 @@ void test_superseded_idle_selections()
     }
     TempFile list;
     ControllerDriver driver;
-    PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms}, {}, {},
-        write_playlist(list, {paths[0], paths[1], paths[2], paths[3], paths[4], paths[5]}));
+    auto controller = make_controller(driver,
+        {.playlist_path = list.write_playlist({paths[0], paths[1], paths[2], paths[3], paths[4], paths[5]})});
     (void)state_is(controller, PlaybackState::stopped);
     // After loading, which validates every item and releases its handles.
     // Declared after the controller, the gates open before it closes.
@@ -974,9 +895,8 @@ void test_stop_and_close_while_run_is_prepared()
         const auto ap = first.write(wave({pcm16(2, 48000), a}));
         const auto bp = second.write(wave({pcm16(2, 48000), b}));
         const auto cp = third.write(wave({pcm16(2, 48000), c}));
-        const auto list_path = write_playlist(list, {ap, bp, cp});
         ControllerDriver driver;
-        PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms}, {}, {}, list_path);
+        auto controller = make_controller(driver, {.playlist_path = list.write_playlist({ap, bp, cp})});
         (void)state_is(controller, PlaybackState::stopped);
         // After loading, which validates every item and releases its handles.
         // Declared after the controller, the gates open before it closes.
@@ -1010,9 +930,7 @@ void test_stop_and_close_while_run_is_prepared()
         if (!closing) {
             third_open.open();
             (void)send(controller, PlaybackCommand::play);
-            const auto done = await(controller, [](const auto& state) {
-                return state.state == PlaybackState::stopped && state.result == PlaybackResult::completed;
-            }, &driver);
+            const auto done = await_playlist_completed(controller, driver);
             expect("a later Play ends at the third item", done.current_index.value_or(0), 2);
             auto expected = a.payload;
             expected.append_range(b.payload);
@@ -1036,8 +954,7 @@ void test_select_and_play_while_run_is_prepared()
     const auto cp = third.write(wave({pcm16(2, 48000), c}));
     const auto dp = fourth.write(wave({pcm16(2, 48000), d}));
     ControllerDriver driver;
-    PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms}, {}, {},
-        write_playlist(list, {ap, bp, cp, dp}));
+    auto controller = make_controller(driver, {.playlist_path = list.write_playlist({ap, bp, cp, dp})});
     (void)state_is(controller, PlaybackState::stopped);
     // After loading; declared after the controller, so they open before it closes.
     OpenGate second_open(bp), third_open(cp);
@@ -1068,11 +985,10 @@ void test_playlist_revalidates_changed_files()
     const auto data = pcm16_ramp(2, 11, 81);
     const auto bp = last.write(wave({pcm16(2, 48000), data}));
     ControllerDriver driver;
-    PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms}, {}, {},
-        write_playlist(list, {ap, bp}));
+    auto controller = make_controller(driver, {.playlist_path = list.write_playlist({ap, bp})});
     const auto initial = state_is(controller, PlaybackState::stopped);
     first.write(Bytes{'b', 'a', 'd'});
-    const auto refused = settle(controller, send(controller, PlaybackCommand::play));
+    const auto refused = perform(controller, PlaybackCommand::play);
     expect_true("a changed first file is a recoverable track refusal",
         refused.state == PlaybackState::stopped && refused.track_error && !refused.faulted());
     expect("unknown rejected media has no stale time base", refused.sample_rate, 0);
@@ -1092,9 +1008,9 @@ void test_settings_failure_before_activation()
     TempFile audio, configuration;
     const auto path = audio.write(wave({pcm16(2, 48000), pcm16_ramp(2, 100)}));
     for (const auto value : {"BufferSize=-1", "StartSilence=1001"}) {
-        const auto text = std::string("[Device.{76543210-89AB-CDEF-8123-456789ABCDEF}]\n") + value;
         ControllerDriver driver;
-        PlaybackController controller(selected, path, driver.activation(), {}, {}, configuration.write(Bytes(text.begin(), text.end())));
+        auto controller = make_controller(driver,
+            {.path = path, .settings = {}, .settings_path = configuration.write_text(device_ini(value))});
         const auto failed = state_is(controller, PlaybackState::failed);
         expect_true("invalid configuration remains observable", failed.error && !failed.settings_loaded);
         expect("a settings error creates no owner window", owner_windows(), 0);
@@ -1108,8 +1024,9 @@ void test_settings_failure_before_activation()
 void test_buffer_capability_diagnostics()
 {
     enum class Failure { manual_width, create, invalid_range, inquiry };
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const auto failure : {Failure::manual_width, Failure::create, Failure::invalid_range, Failure::inquiry}) {
-        TempFile file;
         ControllerDriver driver;
         driver.buffer_size = {48, 192, 48, 48};
         if (failure == Failure::invalid_range) { driver.buffer_size.preferred = 72; }
@@ -1121,9 +1038,8 @@ void test_buffer_capability_diagnostics()
             };
         }
         const long requested = failure == Failure::manual_width ? 72 : 96;
-        PlaybackController controller(selected,
-            file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(),
-            {.start_silence = 0ms, .buffer_frames = requested});
+        auto controller = make_controller(driver,
+            {.path = path, .settings = {.start_silence = 0ms, .buffer_frames = requested}});
         (void)state_is(controller, PlaybackState::stopped);
         const auto play = send(controller, PlaybackCommand::play);
         const auto failed = state_is(controller, PlaybackState::failed);
@@ -1160,12 +1076,11 @@ void test_buffer_capabilities_refresh()
             inquiry.block();
         }
     };
-    PlaybackController controller(selected,
-        file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver, {.path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}))});
     ReleaseGate release_inquiry{inquiry};
     (void)state_is(controller, PlaybackState::stopped);
-    (void)settle(controller, send(controller, PlaybackCommand::play));
-    const auto stopped = settle(controller, send(controller, PlaybackCommand::stop));
+    (void)perform(controller, PlaybackCommand::play);
+    const auto stopped = perform(controller, PlaybackCommand::stop);
     expect("Stop retains the last queried capability", stopped.diagnostics.buffer_capabilities[0].value().preferred, 48);
     const auto replay = send(controller, PlaybackCommand::play);
     inquiry.wait();
@@ -1188,16 +1103,14 @@ void test_application_settings_and_window_save()
     TempFile audio, configuration;
     const auto data = pcm16_ramp(2, 4099, 0x1234);
     const auto path = audio.write(wave({pcm16(2, 48000), data}));
-    const std::string prefix = "[General]\nSelectedDevice={76543210-89AB-CDEF-8123-456789ABCDEF}\n"
-        "[Device.{76543210-89AB-CDEF-8123-456789ABCDEF}]\nName=Studio \xe6\x97\xa5\xe6\x9c\xac\n";
-    const auto original = prefix + "OutputPair=3\nBufferSize=96\nStartSilence=0\n"
-        "[Window]\nX=30\nY=40\nWidth=700\nHeight=500\nMaximized=0\n";
-    const auto settings_path = configuration.write(Bytes(original.begin(), original.end()));
+    const std::string prefix = general_ini() + device_ini("Name=Studio \xe6\x97\xa5\xe6\x9c\xac\n");
+    const auto settings_path = configuration.write_text(prefix + "OutputPair=3\nBufferSize=96\nStartSilence=0\n"
+        "[Window]\nX=30\nY=40\nWidth=700\nHeight=500\nMaximized=0\n");
     ControllerDriver driver;
     driver.outputs = 4;
     driver.first_output = 2;
     driver.buffer_size = {48, 192, 48, 48};
-    PlaybackController controller(CLSID{}, path, driver.activation(), {}, {}, settings_path);
+    auto controller = make_controller(driver, {.clsid = CLSID{}, .path = path, .settings = {}, .settings_path = settings_path});
     const auto initialized = state_is(controller, PlaybackState::stopped);
     expect_true("INI selection initializes the configured device", IsEqualCLSID(initialized.selected_device, selected));
     expect_true("configuration and device are separately confirmed", initialized.settings_loaded && initialized.device_available);
@@ -1208,20 +1121,19 @@ void test_application_settings_and_window_save()
 
     // A completed manual edit affects the next launch, while the current device
     // and every later stream start retain the startup values.
-    const auto edited = prefix + "OutputPair=1\nBufferSize=48\nStartSilence=23\n";
-    configuration.write(Bytes(edited.begin(), edited.end()));
-    (void)settle(controller, send(controller, PlaybackCommand::play));
-    const auto paused = settle(controller, send(controller, PlaybackCommand::pause), &driver);
+    configuration.write_text(prefix + "OutputPair=1\nBufferSize=48\nStartSilence=23\n");
+    (void)perform(controller, PlaybackCommand::play);
+    const auto paused = perform(controller, PlaybackCommand::pause, &driver);
     expect_true("configured pair can pause", paused.state == PlaybackState::paused);
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     (void)state_is(controller, PlaybackState::completed, &driver);
-    (void)settle(controller, send(controller, PlaybackCommand::stop));
+    (void)perform(controller, PlaybackCommand::stop);
     driver.message_notification(kAsioResetRequest, 0, nullptr, nullptr);
     const auto recovered = await(controller, [](const auto& state) {
         return state.state == PlaybackState::stopped && !state.diagnostics.segments[0];
     });
     expect("reset retains the selected output pair", recovered.output_pair, 3);
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     (void)state_is(controller, PlaybackState::completed, &driver);
     const wavplay::settings::WindowPlacement bounds{-120, 50, 900, 650, true};
     const auto receipt = controller.close(bounds);
@@ -1254,12 +1166,11 @@ void test_no_device_and_save_failures()
     TempFile audio, configuration;
     const auto path = audio.write(wave({pcm16(2, 48000), pcm16_ramp(2, 100)}));
     const wavplay::settings::WindowPlacement bounds{20, 30, 700, 500, false};
-    for (const auto text : {"", "[General]\nSelectedDevice=\n", "[General]\nSelectedDevice=invalid\n"}) {
-        const std::string contents(text);
-        const auto settings_path = configuration.write(Bytes(contents.begin(), contents.end()));
+    for (const std::string_view contents : {"", "[General]\nSelectedDevice=\n", "[General]\nSelectedDevice=invalid\n"}) {
+        const auto settings_path = configuration.write_text(contents);
         if (contents.empty()) { expect_true("test removes the initial INI", DeleteFileW(settings_path) != FALSE); }
         ControllerDriver driver;
-        PlaybackController controller(CLSID{}, path, driver.activation(), {}, {}, settings_path);
+        auto controller = make_controller(driver, {.clsid = CLSID{}, .path = path, .settings = {}, .settings_path = settings_path});
         const auto failed = state_is(controller, PlaybackState::failed);
         expect_true("missing or invalid device selection is visible", failed.faulted() && !failed.device_available);
         expect("a missing selection never activates any device", driver.activations, 0);
@@ -1278,8 +1189,7 @@ void test_no_device_and_save_failures()
             });
         }
     }
-    const std::string source = "[General]\nSelectedDevice={76543210-89AB-CDEF-8123-456789ABCDEF}\n";
-    const auto settings_path = configuration.write(Bytes(source.begin(), source.end()));
+    const auto settings_path = configuration.write_text(general_ini());
     {
         PlaybackController controller(CLSID{}, path, [](const CLSID& id) -> IASIO* {
             expect_true("activation receives only the selected CLSID", IsEqualCLSID(id, selected));
@@ -1296,7 +1206,7 @@ void test_no_device_and_save_failures()
     }
     {
         ControllerDriver driver;
-        PlaybackController controller(CLSID{}, path, driver.activation(), {}, {}, settings_path);
+        auto controller = make_controller(driver, {.clsid = CLSID{}, .path = path, .settings = {}, .settings_path = settings_path});
         (void)state_is(controller, PlaybackState::stopped);
         expect("an initialized device has one owner window", owner_windows(), 1);
         const wavplay::core::UniqueHandle locked(CreateFileW(settings_path, GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr));
@@ -1319,10 +1229,10 @@ void test_close_during_list_load()
     // missing device is neither checked nor reported.
     TempFile audio, list;
     const auto path = audio.write(wave({pcm16(2, 48000), pcm16_ramp(2, 100)}));
-    const auto list_path = write_playlist(list, {path});
+    const auto list_path = list.write_playlist({path});
     OpenGate load(path);
     ControllerDriver driver;
-    PlaybackController controller(CLSID{}, L"", driver.activation(), {}, {}, {}, list_path);
+    auto controller = make_controller(driver, {.clsid = CLSID{}, .settings = {}, .playlist_path = list_path});
     ReleaseOpen release{load};
     load.wait();
     const auto receipt = send(controller, PlaybackCommand::close);
@@ -1343,8 +1253,8 @@ void test_no_device_after_playlist()
     const auto ap = first.write(wave({pcm16(2, 48000), pcm16_ramp(2, 7, 1)}));
     const auto bp = second.write(wave({pcm16(2, 48000), pcm16_ramp(2, 11, 31)}));
     ControllerDriver driver;
-    PlaybackController controller(CLSID{}, L"", driver.activation(), {}, {}, {},
-        write_playlist(list, {ap, bp}, "relative.wav\n"));
+    auto controller = make_controller(driver,
+        {.clsid = CLSID{}, .settings = {}, .playlist_path = list.write_playlist({ap, bp}, "relative.wav\n")});
     const auto failed = state_is(controller, PlaybackState::failed);
     expect_true("the settings are published before NO DEVICE", failed.settings_loaded);
     expect_true("the playlist is published before NO DEVICE", failed.playlist && failed.playlist->size() == 2);
@@ -1372,7 +1282,7 @@ void test_close_during_wav_validation()
     const auto path = audio.write(wave({pcm16(2, 48000), pcm16_ramp(2, 100)}));
     OpenGate validation(path);
     ControllerDriver driver;
-    PlaybackController controller(selected, path, driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver, {.path = path});
     ReleaseOpen release{validation};
     validation.wait();
     const auto receipt = send(controller, PlaybackCommand::close);
@@ -1396,10 +1306,10 @@ void test_close_cancels_list_validation()
     TempFile first, second, list;
     const auto first_path = first.write(wave({pcm16(2, 48000), pcm16_ramp(2, 100)}));
     const auto second_path = second.write(wave({pcm16(2, 44100), pcm16_ramp(2, 100)}));
-    const auto list_path = write_playlist(list, {first_path, second_path, first_path, second_path});
+    const auto list_path = list.write_playlist({first_path, second_path, first_path, second_path});
     OpenGate held(first_path), next(second_path);
     ControllerDriver driver;
-    PlaybackController controller(selected, L"", driver.activation(), {}, {}, {}, list_path);
+    auto controller = make_controller(driver, {.settings = {}, .playlist_path = list_path});
     ReleaseOpen release_held{held}, release_next{next};
     held.wait();
     const auto receipt = send(controller, PlaybackCommand::close);
@@ -1420,24 +1330,22 @@ void test_pause_resume_and_eof_replay()
 {
     constexpr std::size_t frames = 7 * ControllerDriver::block + 11;
     const auto data = pcm16_ramp(2, frames, 0x1234);
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), data}));
     for (const bool packed24 : {false, true}) {
-        TempFile file;
         ControllerDriver driver(packed24);
-        PlaybackController controller(selected, file.write(wave({pcm16(2, 48000), data})), driver.activation(), {.start_silence = 0ms});
+        auto controller = make_controller(driver, {.path = path});
         const auto initialized = state_is(controller, PlaybackState::stopped);
         expect("controller reports track length after initialization", initialized.frame_count, frames);
-        const auto play = send(controller, PlaybackCommand::play);
-        const auto playing = settle(controller, play);
-        expect("Play settles after ASIO start", static_cast<int>(playing.state), static_cast<int>(PlaybackState::playing));
-        const auto duplicate = send(controller, PlaybackCommand::play);
-        (void)settle(controller, duplicate);
+        const auto playing = perform(controller, PlaybackCommand::play);
+        expect("Play settles after ASIO start", playing.state, PlaybackState::playing);
+        (void)perform(controller, PlaybackCommand::play);
         const auto pause = send(controller, PlaybackCommand::pause);
         (void)state_is(controller, PlaybackState::pausing);
         const auto paused = settle(controller, pause, &driver);
-        expect("Pause settles after teardown", static_cast<int>(paused.state), static_cast<int>(PlaybackState::paused));
+        expect("Pause settles after teardown", paused.state, PlaybackState::paused);
         expect("pause confirms submitted valid frames", paused.position_frames, 2 * ControllerDriver::block);
-        const auto resume = send(controller, PlaybackCommand::play);
-        (void)settle(controller, resume);
+        (void)perform(controller, PlaybackCommand::play);
         // A Play while playing settles at once without touching the run. No
         // other request follows it, so only EOF ends this run: it must keep
         // that receipt settled rather than fall back to the run's own Play.
@@ -1446,8 +1354,7 @@ void test_pause_resume_and_eof_replay()
         const auto completed = state_is(controller, PlaybackState::completed, &driver);
         expect("EOF keeps a duplicate Play settled", completed.settled, repeated);
         expect("resumed EOF position", completed.position_frames, frames);
-        const auto replay = send(controller, PlaybackCommand::play);
-        (void)settle(controller, replay);
+        (void)perform(controller, PlaybackCommand::play);
         (void)state_is(controller, PlaybackState::completed, &driver);
         (void)close(controller);
         expect("duplicate Play does not create another run", driver.starts, 3);
@@ -1470,10 +1377,9 @@ void test_same_track_select_and_play()
     TempFile file, list;
     const auto* path = file.write(wave({pcm16(2, 48000), data}));
     ControllerDriver driver;
-    PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms}, {}, {},
-        write_playlist(list, {path}));
+    auto controller = make_controller(driver, {.playlist_path = list.write_playlist({path})});
     (void)state_is(controller, PlaybackState::stopped);
-    const auto playing = settle(controller, send(controller, PlaybackCommand::play));
+    const auto playing = perform(controller, PlaybackCommand::play);
     expect_true("the current playlist item is playing", playing.state == PlaybackState::playing &&
         playing.current_index.has_value());
     // Keep both runs within initial priming. Only these manual callbacks advance
@@ -1491,9 +1397,7 @@ void test_same_track_select_and_play()
     // must begin at frame zero, not at the retired run's submitted position.
     expect("restart counts only the new run's initial submissions", restarted.position_frames,
         2 * ControllerDriver::block);
-    const auto completed = await(controller, [](const auto& state) {
-        return state.state == PlaybackState::stopped && state.result == PlaybackResult::completed;
-    }, &driver);
+    const auto completed = await_playlist_completed(controller, driver);
     expect("same-item replay reaches the full track end", completed.position_frames, frames);
     expect("same-item replay keeps its selection receipt settled", completed.settled, restart);
     const auto closed = close(controller);
@@ -1514,14 +1418,14 @@ void test_stop_then_play()
     const auto data = pcm16_ramp(2, frames, 0x2345);
     TempFile file;
     ControllerDriver driver(true);
-    PlaybackController controller(selected, file.write(wave({pcm16(2, 48000), data})), driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver, {.path = file.write(wave({pcm16(2, 48000), data}))});
     (void)state_is(controller, PlaybackState::stopped);
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     const auto stopped = send(controller, PlaybackCommand::stop);
     const auto replay = send(controller, PlaybackCommand::play);
     expect("receipts retain Stop then Play order", replay, stopped + 1);
     const auto restarted = settle(controller, replay);
-    expect("Stop then Play restarts", static_cast<int>(restarted.state), static_cast<int>(PlaybackState::playing));
+    expect("Stop then Play restarts", restarted.state, PlaybackState::playing);
     expect("restart reports only the new run's initial submitted blocks", restarted.position_frames,
         2 * ControllerDriver::block);
     (void)state_is(controller, PlaybackState::completed, &driver);
@@ -1537,17 +1441,16 @@ void test_pending_pause_stop_and_play()
     TempFile file;
     const auto data = pcm16_ramp(2, 7 * ControllerDriver::block + 11, 0x3456);
     ControllerDriver driver;
-    PlaybackController controller(selected, file.write(wave({pcm16(2, 48000), data})), driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver, {.path = file.write(wave({pcm16(2, 48000), data}))});
     (void)state_is(controller, PlaybackState::stopped);
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     const auto pause = send(controller, PlaybackCommand::pause);
     (void)state_is(controller, PlaybackState::pausing);
-    const auto stop = send(controller, PlaybackCommand::stop);
-    const auto stopped = settle(controller, stop); // No callback: Stop must cancel the pause drain.
-    expect("Stop settles earlier Pause as well", static_cast<int>(stopped.settled >= pause), 1);
-    expect("Stop overrides a pending Pause", static_cast<int>(stopped.state), static_cast<int>(PlaybackState::stopped));
+    const auto stopped = perform(controller, PlaybackCommand::stop); // No callback: Stop must cancel the pause drain.
+    expect_true("Stop settles earlier Pause as well", stopped.settled >= pause);
+    expect("Stop overrides a pending Pause", stopped.state, PlaybackState::stopped);
     expect("pending Pause then Stop rewinds", stopped.position_frames, 0);
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     (void)state_is(controller, PlaybackState::completed, &driver);
     (void)close(controller);
     check_capture(driver.captures.at(1), data.payload, 0, data.payload.size() / 4, false);
@@ -1560,8 +1463,7 @@ void test_nonblocking_and_full_queue_close()
     ControllerDriver driver;
     CallGate initialization;
     driver.on_init = [&] { initialization.block(); };
-    PlaybackController controller(selected,
-        file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver, {.path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}))});
     // Destroy this guard before controller if an assertion fails below.
     ReleaseGate release{initialization};
     initialization.wait();
@@ -1590,14 +1492,8 @@ void test_stop_completion_follows_cleanup()
     TempFile file;
     ControllerDriver driver;
     CallGate teardown;
-    bool blocked{};
-    driver.on_call = [&](MockAsio::Call call) {
-        if (call == MockAsio::Call::stop && !std::exchange(blocked, true)) {
-            teardown.block();
-        }
-    };
-    PlaybackController controller(selected,
-        file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+    block_once(driver, MockAsio::Call::stop, teardown);
+    auto controller = make_controller(driver, {.path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}))});
     ReleaseGate release{teardown};
     (void)state_is(controller, PlaybackState::stopped);
     const auto started = send(controller, PlaybackCommand::play);
@@ -1618,16 +1514,16 @@ void test_stop_completion_follows_cleanup()
 
 void test_close_states_and_restore()
 {
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const auto before_close : {PlaybackState::stopped, PlaybackState::playing, PlaybackState::paused}) {
-        TempFile file;
         ControllerDriver driver;
         driver.sample_rate = 44100;
         driver.notify_rate_changes = true;
-        PlaybackController controller(selected,
-            file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+        auto controller = make_controller(driver, {.path = path});
         (void)state_is(controller, PlaybackState::stopped);
         if (before_close != PlaybackState::stopped) {
-            (void)settle(controller, send(controller, PlaybackCommand::play));
+            (void)perform(controller, PlaybackCommand::play);
         }
         if (before_close == PlaybackState::paused) {
             const auto pause = send(controller, PlaybackCommand::pause);
@@ -1635,8 +1531,8 @@ void test_close_states_and_restore()
             (void)settle(controller, pause, &driver);
         }
         const auto closed = close(controller);
-        expect("normal close has no exception", static_cast<int>(static_cast<bool>(closed.error)), 0);
-        expect("close restores the original 44.1 kHz clock", static_cast<int>(driver.sample_rate == 44100), 1);
+        expect_true("normal close has no exception", !closed.error);
+        expect_true("close restores the original 44.1 kHz clock", driver.sample_rate == 44100);
         expect("close releases active buffers", driver.disposals, before_close == PlaybackState::stopped ? 0 : 1);
         driver.check_closed();
     }
@@ -1644,48 +1540,48 @@ void test_close_states_and_restore()
 
 void test_failures()
 {
-    for (unsigned failure = 0; failure < 4; ++failure) {
-        TempFile file;
+    enum class Failure { init, start, dispose, restore };
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
+    for (const auto failure : {Failure::init, Failure::start, Failure::dispose, Failure::restore}) {
         ControllerDriver driver;
-        driver.fail_init = failure == 0;
-        driver.fail_start = failure == 1;
-        driver.fail_dispose = failure == 2;
-        driver.refuse_restore = failure == 3;
-        if (failure == 3) {
+        driver.fail_init = failure == Failure::init;
+        driver.fail_start = failure == Failure::start;
+        driver.fail_dispose = failure == Failure::dispose;
+        driver.refuse_restore = failure == Failure::restore;
+        if (failure == Failure::restore) {
             driver.sample_rate = 44100;
         }
-        PlaybackController controller(selected,
-            file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
-        if (failure == 0) {
+        auto controller = make_controller(driver, {.path = path});
+        if (failure == Failure::init) {
             (void)state_is(controller, PlaybackState::failed);
         } else {
             (void)state_is(controller, PlaybackState::stopped);
             const auto play = send(controller, PlaybackCommand::play);
-            if (failure == 1) {
+            if (failure == Failure::start) {
                 const auto failed = state_is(controller, PlaybackState::failed);
                 expect("failed Play settles its receipt", failed.settled, play);
-                expect("failed start keeps its verified buffer setup",
-                    static_cast<int>(failed.diagnostics.segments[0].has_value()), 1);
+                expect_true("failed start keeps its verified buffer setup", failed.diagnostics.segments[0].has_value());
                 expect("failed start keeps the actual buffer width",
                     failed.diagnostics.segments[0]->buffer_frames, ControllerDriver::block);
                 expect("failed start keeps the reported latency",
                     failed.diagnostics.segments[0]->output_latency_frames, 73);
             } else {
                 (void)settle(controller, play);
-                if (failure == 2) {
+                if (failure == Failure::dispose) {
                     const auto stop = send(controller, PlaybackCommand::stop);
                     const auto failed = state_is(controller, PlaybackState::failed);
                     expect("failed Stop settles its receipt", failed.settled, stop);
                 }
             }
         }
-        if (failure != 3) {
+        if (failure != Failure::restore) {
             expect("faulted controller rejects new Play", controller.submit(PlaybackCommand::play), 0);
         }
         const auto closed = close(controller);
-        expect("close retains initialization/playback/restore error", static_cast<int>(static_cast<bool>(closed.error)), 1);
+        expect_true("close retains initialization/playback/restore error", static_cast<bool>(closed.error));
         expect("Close keeps verified diagnostics, including failed start",
-            static_cast<int>(closed.diagnostics.segments[0].has_value()), failure == 0 ? 0 : 1);
+            closed.diagnostics.segments[0].has_value(), failure != Failure::init);
         driver.check_closed();
     }
 }
@@ -1697,22 +1593,14 @@ void test_read_error_cause()
     TempFile file;
     constexpr std::uint32_t rate = 48000;
     const auto path = file.write(wave({pcm16(2, rate), pcm16_ramp(2, 3 * rate + 11, 1)}));
-    const auto handle = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (handle == INVALID_HANDLE_VALUE) {
-        wavplay::core::throw_last_error("open read-error lock");
-    }
-    const wavplay::core::UniqueHandle lock(handle);
     // With 100 ms blocks, the two-second ring holds exactly the frames before the lock.
-    const auto offset = wavplay::media::WavReader(path).info().data_offset + std::uint64_t{2} * rate * 4;
-    if (!LockFile(lock.get(), static_cast<DWORD>(offset), 0, 4, 0)) {
-        wavplay::core::throw_last_error("lock the first refill frame");
-    }
+    const auto lock = lock_wav_frame(path, std::uint64_t{2} * rate);
     ControllerDriver driver(false, rate / 10);
-    PlaybackController controller(selected, path, driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver, {.path = path});
     (void)state_is(controller, PlaybackState::stopped);
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     const auto failed = state_is(controller, PlaybackState::failed, &driver);
-    expect("a failed refill is a read error", static_cast<int>(failed.result), static_cast<int>(PlaybackResult::read_error));
+    expect("a failed refill is a read error", failed.result, PlaybackResult::read_error);
     expect_true("the read error keeps its cause", static_cast<bool>(failed.error));
     try {
         std::rethrow_exception(failed.error);
@@ -1723,7 +1611,7 @@ void test_read_error_cause()
     }
     expect("a read error never restarts", driver.starts, 1);
     const auto closed = close(controller);
-    expect("Close keeps the read error", static_cast<int>(closed.result), static_cast<int>(PlaybackResult::read_error));
+    expect("Close keeps the read error", closed.result, PlaybackResult::read_error);
     expect_true("Close keeps the read error's cause", closed.error == failed.error);
     driver.check_closed();
 }
@@ -1740,12 +1628,11 @@ void test_cleanup_failure_keeps_original()
             throw std::system_error(ERROR_GEN_FAILURE, std::system_category(), "Injected start failure");
         }
     };
-    PlaybackController controller(selected,
-        file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver, {.path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}))});
     (void)state_is(controller, PlaybackState::stopped);
     (void)send(controller, PlaybackCommand::play);
     const auto failed = state_is(controller, PlaybackState::failed);
-    expect("failed cleanup is a driver error", static_cast<int>(failed.result), static_cast<int>(PlaybackResult::driver_error));
+    expect("failed cleanup is a driver error", failed.result, PlaybackResult::driver_error);
     expect_true("failed cleanup keeps an exception", static_cast<bool>(failed.error));
     bool nested{};
     try {
@@ -1769,26 +1656,26 @@ void test_cleanup_failure_keeps_original()
 
 void test_notification_during_stop()
 {
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const long selector : {kAsioResetRequest, kAsioBufferSizeChange, kAsioOverload}) {
         for (const auto boundary : {MockAsio::Call::stop, MockAsio::Call::dispose}) {
-            TempFile file;
             ControllerDriver driver;
             driver.on_call = [&](MockAsio::Call call) {
                 if (call == boundary) {
                     driver.message_notification(selector, 0, nullptr, nullptr);
                 }
             };
-            PlaybackController controller(selected,
-                file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+            auto controller = make_controller(driver, {.path = path});
             (void)state_is(controller, PlaybackState::stopped);
-            (void)settle(controller, send(controller, PlaybackCommand::play));
+            (void)perform(controller, PlaybackCommand::play);
             const auto stop = send(controller, PlaybackCommand::stop);
             const bool recoverable = selector != kAsioOverload;
             const auto settled = settle(controller, stop);
             const auto ended = state_is(controller, recoverable ? PlaybackState::stopped : PlaybackState::failed);
             expect("notification settles the Stop receipt", settled.settled, stop);
-            expect("notification distinguishes recovery from a fault", static_cast<int>(ended.result),
-                static_cast<int>(recoverable ? PlaybackResult::stopped : PlaybackResult::underrun));
+            expect("notification distinguishes recovery from a fault", ended.result,
+                recoverable ? PlaybackResult::stopped : PlaybackResult::underrun);
             expect("only recoverable notifications reinitialize", driver.inits, recoverable ? 2 : 1);
             if (!recoverable) {
                 expect("notification failure rejects another Play", controller.submit(PlaybackCommand::play), 0);
@@ -1802,19 +1689,14 @@ void test_notification_during_stop()
 
 void test_controls_during_startup()
 {
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const auto blocked_call : {MockAsio::Call::create, MockAsio::Call::start}) {
         for (const auto command : {PlaybackCommand::pause, PlaybackCommand::stop, PlaybackCommand::close}) {
-            TempFile file;
             ControllerDriver driver;
             CallGate startup;
-            bool blocked{};
-            driver.on_call = [&](MockAsio::Call call) {
-                if (call == blocked_call && !std::exchange(blocked, true)) {
-                    startup.block();
-                }
-            };
-            PlaybackController controller(selected,
-                file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+            block_once(driver, blocked_call, startup);
+            auto controller = make_controller(driver, {.path = path});
             ReleaseGate release{startup};
             (void)state_is(controller, PlaybackState::stopped);
             const auto play = send(controller, PlaybackCommand::play);
@@ -1829,8 +1711,8 @@ void test_controls_during_startup()
                 controller.join();
             } else {
                 const auto stopped = settle(controller, interrupt, command == PlaybackCommand::pause ? &driver : nullptr);
-                expect("startup control settles in its requested idle state", static_cast<int>(stopped.state),
-                    static_cast<int>(command == PlaybackCommand::pause ? PlaybackState::paused : PlaybackState::stopped));
+                expect("startup control settles in its requested idle state", stopped.state,
+                    command == PlaybackCommand::pause ? PlaybackState::paused : PlaybackState::stopped);
                 if (command == PlaybackCommand::stop) {
                     expect("startup Stop rewinds", stopped.position_frames, 0);
                 }
@@ -1846,21 +1728,16 @@ void test_controls_during_startup()
 
 void test_close_during_teardown()
 {
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const auto blocked_call : {MockAsio::Call::stop, MockAsio::Call::dispose}) {
-        TempFile file;
         ControllerDriver driver;
         CallGate teardown;
-        bool blocked{};
-        driver.on_call = [&](MockAsio::Call call) {
-            if (call == blocked_call && !std::exchange(blocked, true)) {
-                teardown.block();
-            }
-        };
-        PlaybackController controller(selected,
-            file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+        block_once(driver, blocked_call, teardown);
+        auto controller = make_controller(driver, {.path = path});
         ReleaseGate release{teardown};
         (void)state_is(controller, PlaybackState::stopped);
-        (void)settle(controller, send(controller, PlaybackCommand::play));
+        (void)perform(controller, PlaybackCommand::play);
         (void)send(controller, PlaybackCommand::stop);
         teardown.wait();
         (void)send(controller, PlaybackCommand::play);
@@ -1878,24 +1755,23 @@ void test_close_during_teardown()
 void enter_idle_state(PlaybackController& controller, ControllerDriver& driver, PlaybackState state)
 {
     (void)state_is(controller, PlaybackState::stopped);
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     if (state == PlaybackState::completed) {
         (void)state_is(controller, state, &driver);
     } else {
-        const auto receipt = send(controller, state == PlaybackState::paused ? PlaybackCommand::pause : PlaybackCommand::stop);
-        (void)settle(controller, receipt, &driver);
+        (void)perform(controller, state == PlaybackState::paused ? PlaybackCommand::pause : PlaybackCommand::stop, &driver);
         (void)state_is(controller, state);
     }
 }
 
 void test_idle_driver_notifications()
 {
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const auto idle : {PlaybackState::stopped, PlaybackState::paused, PlaybackState::completed}) {
         for (const long selector : {kAsioResetRequest, kAsioBufferSizeChange, kAsioOverload}) {
-            TempFile file;
             ControllerDriver driver;
-            PlaybackController controller(selected,
-                file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+            auto controller = make_controller(driver, {.path = path});
             enter_idle_state(controller, driver, idle);
             driver.message_notification(selector, 0, nullptr, nullptr);
             const bool recoverable = selector != kAsioOverload;
@@ -1903,8 +1779,8 @@ void test_idle_driver_notifications()
                 return recoverable ? state.state == PlaybackState::stopped && !state.diagnostics.segments[0] :
                     state.state == PlaybackState::failed;
             });
-            expect("idle notification distinguishes recovery from a fault", static_cast<int>(ended.result),
-                static_cast<int>(recoverable ? PlaybackResult::stopped : PlaybackResult::underrun));
+            expect("idle notification distinguishes recovery from a fault", ended.result,
+                recoverable ? PlaybackResult::stopped : PlaybackResult::underrun);
             expect("idle notification opens only for recovery", driver.inits, recoverable ? 2 : 1);
             if (recoverable) {
                 expect("idle recovery discards the retained position", ended.position_frames, 0);
@@ -1917,7 +1793,7 @@ void test_idle_driver_notifications()
                 expect("idle fault rejects replay", controller.submit(PlaybackCommand::play), 0);
             }
             const auto closed = close(controller);
-            expect("Close preserves idle notification outcome", static_cast<int>(closed.result), static_cast<int>(ended.result));
+            expect("Close preserves idle notification outcome", closed.result, ended.result);
             expect("idle fault does not restart ASIO", driver.starts, 1);
             driver.check_closed();
         }
@@ -1941,13 +1817,13 @@ void test_idle_fault_reaching_play()
             }
         }
     };
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const auto idle : {PlaybackState::stopped, PlaybackState::paused, PlaybackState::completed}) {
         for (const long selector : {kAsioResetRequest, kAsioBufferSizeChange, kAsioOverload}) {
-            TempFile file;
             ControllerDriver driver;
             FaultWhenStarting hook{driver, selector};
-            PlaybackController controller(selected, file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})),
-                driver.activation(), {.start_silence = 0ms}, {FaultWhenStarting::changed, &hook});
+            auto controller = make_controller(driver, {.path = path, .listener = {FaultWhenStarting::changed, &hook}});
             enter_idle_state(controller, driver, idle);
             const auto paused_at = controller.snapshot().position_frames;
             hook.armed = true;
@@ -1955,11 +1831,11 @@ void test_idle_fault_reaching_play()
             const bool recoverable = selector != kAsioOverload;
             (void)settle(controller, play);
             const auto failed = state_is(controller, recoverable ? PlaybackState::stopped : PlaybackState::failed);
-            expect("fault was injected before the Play reached the player", static_cast<int>(hook.armed.load()), 0);
+            expect_true("fault was injected before the Play reached the player", !hook.armed.load());
             expect("Play that met an idle fault settles its receipt", failed.settled, play);
-            expect("Play publishes the idle fault's own result", static_cast<int>(failed.result),
-                static_cast<int>(recoverable ? PlaybackResult::stopped : PlaybackResult::underrun));
-            expect("Play publishes the idle fault without a generic refusal", static_cast<int>(static_cast<bool>(failed.error)), 0);
+            expect("Play publishes the idle fault's own result", failed.result,
+                recoverable ? PlaybackResult::stopped : PlaybackResult::underrun);
+            expect_true("Play publishes the idle fault without a generic refusal", !failed.error);
             // Play after EOF rewinds before it reaches the player; otherwise the idle position stays.
             expect("idle fault keeps the idle position", failed.position_frames,
                 !recoverable && idle == PlaybackState::paused ? paused_at : 0);
@@ -1968,8 +1844,8 @@ void test_idle_fault_reaching_play()
                 expect("idle fault rejects another Play", controller.submit(PlaybackCommand::play), 0);
             }
             const auto closed = close(controller);
-            expect("Close preserves the fault Play reported", static_cast<int>(closed.result), static_cast<int>(failed.result));
-            expect("Close adds no exception to the reported fault", static_cast<int>(static_cast<bool>(closed.error)), 0);
+            expect("Close preserves the fault Play reported", closed.result, failed.result);
+            expect_true("Close adds no exception to the reported fault", !closed.error);
             expect("idle fault before Play does not restart ASIO", driver.starts, 1);
             driver.check_closed();
         }
@@ -1985,10 +1861,7 @@ void test_active_reinitialization(long selector)
     driver.sample_rate = 44100;
     driver.notify_rate_changes = true;
     CallGate teardown, initialization;
-    bool blocked{};
-    driver.on_call = [&](MockAsio::Call call) {
-        if (call == MockAsio::Call::stop && !std::exchange(blocked, true)) { teardown.block(); }
-    };
+    block_once(driver, MockAsio::Call::stop, teardown);
     driver.on_release = [&] {
         if (driver.releases == 0) {
             // Notifications from the retired instance coalesce with its request.
@@ -2008,19 +1881,18 @@ void test_active_reinitialization(long selector)
         }
     };
     const auto path = file.write(wave({pcm16(2, 48000), data}));
-    PlaybackController controller(selected, path, driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver, {.path = path});
     ReleaseGate release_teardown{teardown}, release_initialization{initialization};
     (void)state_is(controller, PlaybackState::stopped);
     const auto owner = driver.owner_window;
     const auto thread = driver.owner_thread;
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     driver.message_notification(selector, 96, nullptr, nullptr);
     teardown.wait();
     const auto pending = send(controller, PlaybackCommand::play);
     teardown.open();
     initialization.wait();
-    expect("blocked recovery exposes its state", static_cast<int>(controller.snapshot().state),
-        static_cast<int>(PlaybackState::reinitializing));
+    expect("blocked recovery exposes its state", controller.snapshot().state, PlaybackState::reinitializing);
     for (const auto command : {PlaybackCommand::play, PlaybackCommand::pause, PlaybackCommand::stop}) {
         expect("transport is rejected until reinitialization completes", controller.submit(command), 0);
     }
@@ -2041,7 +1913,7 @@ void test_active_reinitialization(long selector)
     const auto deletion_error = GetLastError();
     expect("selected WAV remains protected through recovery", deleted, FALSE);
     expect("WAV deletion fails through sharing protection", deletion_error, ERROR_SHARING_VIOLATION);
-    const auto playing = settle(controller, send(controller, PlaybackCommand::play));
+    const auto playing = perform(controller, PlaybackCommand::play);
     expect("explicit Play queries the fresh buffer width", playing.diagnostics.segments[0]->buffer_frames, 96);
     expect("explicit Play publishes the fresh capabilities", playing.diagnostics.buffer_capabilities[0].value().preferred, 96);
     expect("explicit Play queries the fresh output type", playing.diagnostics.segments[0]->output_types[0], ASIOSTInt24LSB);
@@ -2055,25 +1927,27 @@ void test_active_reinitialization(long selector)
 
 void test_reinitialization_fault_priority()
 {
-    for (unsigned fault = 0; fault < 4; ++fault) {
-        TempFile file;
+    enum class TeardownFault { overload, clock_loss, fail_stop, fail_dispose };
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
+    for (const auto fault : {TeardownFault::overload, TeardownFault::clock_loss,
+             TeardownFault::fail_stop, TeardownFault::fail_dispose}) {
         ControllerDriver driver;
-        driver.fail_stop = fault == 2;
-        driver.fail_dispose = fault == 3;
+        driver.fail_stop = fault == TeardownFault::fail_stop;
+        driver.fail_dispose = fault == TeardownFault::fail_dispose;
         driver.on_call = [&](MockAsio::Call call) {
             if (call == MockAsio::Call::stop) {
-                if (fault == 0) { driver.message_notification(kAsioOverload, 0, nullptr, nullptr); }
-                if (fault == 1) { driver.rate_notification(0); }
+                if (fault == TeardownFault::overload) { driver.message_notification(kAsioOverload, 0, nullptr, nullptr); }
+                if (fault == TeardownFault::clock_loss) { driver.rate_notification(0); }
             }
         };
-        PlaybackController controller(selected,
-            file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+        auto controller = make_controller(driver, {.path = path});
         (void)state_is(controller, PlaybackState::stopped);
-        (void)settle(controller, send(controller, PlaybackCommand::play));
+        (void)perform(controller, PlaybackCommand::play);
         driver.message_notification(kAsioResetRequest, 0, nullptr, nullptr);
         const auto failed = state_is(controller, PlaybackState::failed);
-        expect("teardown fault wins over recovery", static_cast<int>(failed.result),
-            static_cast<int>(fault == 0 ? PlaybackResult::underrun : PlaybackResult::driver_error));
+        expect("teardown fault wins over recovery", failed.result,
+            fault == TeardownFault::overload ? PlaybackResult::underrun : PlaybackResult::driver_error);
         expect("fault prevents reinitialization", driver.inits, 1);
         expect("fault prevents replay", controller.submit(PlaybackCommand::play), 0);
         (void)close(controller);
@@ -2090,11 +1964,12 @@ void test_reinitialization_revalidates_manual_width()
     driver.on_init = [&] {
         if (driver.inits == 2) { driver.buffer_size = {48, 48, 48, 0}; }
     };
-    PlaybackController controller(selected,
-        file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(),
-        {.start_silence = 0ms, .buffer_frames = 96});
+    auto controller = make_controller(driver, {
+        .path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})),
+        .settings = {.start_silence = 0ms, .buffer_frames = 96}
+    });
     (void)state_is(controller, PlaybackState::stopped);
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     driver.message_notification(kAsioBufferSizeChange, 48, nullptr, nullptr);
     const auto recovered = state_is(controller, PlaybackState::stopped);
     expect("recovery retains the requested width", recovered.requested_buffer_frames, 96);
@@ -2114,11 +1989,12 @@ void test_reinitialization_failure()
 {
     enum class Failure { restore, init, reset, overload, clock_notification, release_overload, release_clock,
         null_activation, activation_exception, buffer_change, invalid_clock, no_clock, clock_error, inquiry_exception };
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const auto failure : {Failure::restore, Failure::init, Failure::reset, Failure::overload,
         Failure::clock_notification, Failure::release_overload, Failure::release_clock, Failure::null_activation,
         Failure::activation_exception, Failure::buffer_change, Failure::invalid_clock, Failure::no_clock,
         Failure::clock_error, Failure::inquiry_exception}) {
-        TempFile file;
         ControllerDriver driver;
         unsigned activation_attempts{}, fresh_rate_queries{};
         const auto activate = driver.activation();
@@ -2160,10 +2036,9 @@ void test_reinitialization_failure()
         driver.on_call = [&](MockAsio::Call call) {
             if (driver.inits == 2 && call == MockAsio::Call::rate) { ++fresh_rate_queries; }
         };
-        PlaybackController controller(selected,
-            file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), factory, {.start_silence = 0ms});
+        PlaybackController controller(selected, path, factory, {.start_silence = 0ms});
         (void)state_is(controller, PlaybackState::stopped);
-        (void)settle(controller, send(controller, PlaybackCommand::play));
+        (void)perform(controller, PlaybackCommand::play);
         driver.message_notification(kAsioBufferSizeChange, 96, nullptr, nullptr);
         const auto failed = state_is(controller, PlaybackState::failed);
         expect_true("reinitialization failure remains observable", failed.faulted());
@@ -2177,11 +2052,10 @@ void test_reinitialization_failure()
             retirement_failed || activation_failed ? 1 : 2);
         const bool exception = failure == Failure::restore || failure == Failure::init || activation_failed ||
             failure == Failure::clock_error || failure == Failure::inquiry_exception;
-        expect("recovery preserves exceptions separately from notifications", static_cast<int>(static_cast<bool>(failed.error)),
-            static_cast<int>(exception));
+        expect("recovery preserves exceptions separately from notifications", static_cast<bool>(failed.error), exception);
         const bool overload = failure == Failure::overload || failure == Failure::release_overload;
-        expect("recovery preserves the specific failure result", static_cast<int>(failed.result),
-            static_cast<int>(overload ? PlaybackResult::underrun : PlaybackResult::driver_error));
+        expect("recovery preserves the specific failure result", failed.result,
+            overload ? PlaybackResult::underrun : PlaybackResult::driver_error);
         const bool clock_query_failed = failure == Failure::invalid_clock || failure == Failure::no_clock ||
             failure == Failure::clock_error;
         expect("only clock inquiry failures reach the fresh rate query", fresh_rate_queries, clock_query_failed ? 1 : 0);
@@ -2198,8 +2072,9 @@ void test_reinitialization_failure()
 void test_close_during_reinitialization()
 {
     enum class Boundary { release, init, overload_query };
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const auto phase : {Boundary::release, Boundary::init, Boundary::overload_query}) {
-        TempFile file;
         ControllerDriver driver;
         CallGate boundary;
         driver.on_release = [&] {
@@ -2211,13 +2086,12 @@ void test_close_during_reinitialization()
         driver.on_future = [&] {
             if (phase == Boundary::overload_query && driver.overload_queries == 2) { boundary.block(); }
         };
-        PlaybackController controller(selected,
-            file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+        auto controller = make_controller(driver, {.path = path});
         ReleaseGate release{boundary};
         enter_idle_state(controller, driver, PlaybackState::paused);
         driver.message_notification(kAsioResetRequest, 0, nullptr, nullptr);
         boundary.wait();
-        const auto rate_queries = std::count(driver.calls.begin(), driver.calls.end(), MockAsio::Call::rate);
+        const auto rate_queries = std::ranges::count(driver.calls, MockAsio::Call::rate);
         const auto receipt = send(controller, PlaybackCommand::close);
         boundary.open();
         const auto closed = state_is(controller, PlaybackState::closed);
@@ -2226,7 +2100,7 @@ void test_close_during_reinitialization()
         expect("Close prevents any not-yet-entered init", driver.inits, phase == Boundary::release ? 1 : 2);
         if (phase == Boundary::overload_query) {
             expect("Close during overload inquiry avoids the following clock query",
-                std::count(driver.calls.begin(), driver.calls.end(), MockAsio::Call::rate), rate_queries);
+                std::ranges::count(driver.calls, MockAsio::Call::rate), rate_queries);
         }
         expect("Close during recovery never restarts playback", driver.starts, 1);
         driver.check_closed();
@@ -2235,31 +2109,34 @@ void test_close_during_reinitialization()
 
 void test_fault_during_driver_release()
 {
+    enum class ReleaseEvent { restored_rate, reset, overload, clock_loss };
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const auto idle : {PlaybackState::stopped, PlaybackState::paused, PlaybackState::completed}) {
-        for (unsigned fault = 0; fault < 4; ++fault) {
-            TempFile file;
+        for (const auto event : {ReleaseEvent::restored_rate, ReleaseEvent::reset,
+                 ReleaseEvent::overload, ReleaseEvent::clock_loss}) {
             ControllerDriver driver;
             driver.sample_rate = 44100;
             driver.notify_rate_changes = true;
             driver.on_release = [&] {
-                if (fault == 0) {
+                if (event == ReleaseEvent::restored_rate) {
                     driver.rate_notification(driver.sample_rate); // A late confirmation of the restored clock.
-                } else if (fault == 3) {
+                } else if (event == ReleaseEvent::clock_loss) {
                     driver.rate_notification(0); // Clock loss remains a fault during restoration.
                 } else {
-                    driver.message_notification(fault == 1 ? kAsioResetRequest : kAsioOverload, 0, nullptr, nullptr);
+                    driver.message_notification(event == ReleaseEvent::reset ? kAsioResetRequest : kAsioOverload, 0, nullptr, nullptr);
                 }
             };
-            PlaybackController controller(selected,
-                file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+            auto controller = make_controller(driver, {.path = path});
             enter_idle_state(controller, driver, idle);
             const auto closed = close(controller);
-            const auto healthy = idle == PlaybackState::paused ? wavplay::playback::PlaybackResult::paused :
-                idle == PlaybackState::stopped ? wavplay::playback::PlaybackResult::stopped : wavplay::playback::PlaybackResult::completed;
-            const auto expected = fault == 0 ? healthy : fault == 1 ? PlaybackResult::reinitialize_required :
-                fault == 2 ? PlaybackResult::underrun : PlaybackResult::driver_error;
-            expect("Close distinguishes restored clock from a Release fault", static_cast<int>(closed.result), static_cast<int>(expected));
-            expect("Release notifications do not prevent clock restoration", static_cast<int>(driver.sample_rate == 44100), 1);
+            const auto healthy = idle == PlaybackState::paused ? PlaybackResult::paused :
+                idle == PlaybackState::stopped ? PlaybackResult::stopped : PlaybackResult::completed;
+            const auto expected = event == ReleaseEvent::restored_rate ? healthy :
+                event == ReleaseEvent::reset ? PlaybackResult::reinitialize_required :
+                event == ReleaseEvent::overload ? PlaybackResult::underrun : PlaybackResult::driver_error;
+            expect("Close distinguishes restored clock from a Release fault", closed.result, expected);
+            expect_true("Release notifications do not prevent clock restoration", driver.sample_rate == 44100);
             driver.check_closed();
         }
     }
@@ -2267,8 +2144,9 @@ void test_fault_during_driver_release()
 
 void test_close_keeps_fault_after_cancelled_reinitialization()
 {
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const bool clock_loss : {false, true}) {
-        TempFile file;
         ControllerDriver driver;
         driver.sample_rate = 44100;
         driver.notify_rate_changes = true;
@@ -2283,11 +2161,10 @@ void test_close_keeps_fault_after_cancelled_reinitialization()
                 driver.message_notification(kAsioOverload, 0, nullptr, nullptr);
             }
         };
-        PlaybackController controller(selected,
-            file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+        auto controller = make_controller(driver, {.path = path});
         ReleaseGate release{teardown};
         (void)state_is(controller, PlaybackState::stopped);
-        (void)settle(controller, send(controller, PlaybackCommand::play));
+        (void)perform(controller, PlaybackCommand::play);
         driver.message_notification(kAsioResetRequest, 0, nullptr, nullptr);
         teardown.wait();
         // play() will cache and report reinitialize_required. Close is already
@@ -2296,8 +2173,8 @@ void test_close_keeps_fault_after_cancelled_reinitialization()
         teardown.open();
         const auto closed = state_is(controller, PlaybackState::closed);
         controller.join();
-        expect("final Release fault replaces a reported recovery request", static_cast<int>(closed.result),
-            static_cast<int>(clock_loss ? PlaybackResult::driver_error : PlaybackResult::underrun));
+        expect("final Release fault replaces a reported recovery request", closed.result,
+            clock_loss ? PlaybackResult::driver_error : PlaybackResult::underrun);
         expect_true("final notification preserves its own result without an exception", !closed.error);
         expect("Close settles the cancelled recovery", closed.settled, receipt);
         expect("Close never reopens the cancelled recovery", driver.inits, 1);
@@ -2309,18 +2186,18 @@ void test_close_keeps_fault_after_cancelled_reinitialization()
 
 void test_window_shutdown()
 {
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (const bool quit : {false, true}) {
         for (const auto state : {PlaybackState::stopped, PlaybackState::playing, PlaybackState::paused}) {
-            TempFile file;
             ControllerDriver driver;
-            PlaybackController controller(selected,
-                file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+            auto controller = make_controller(driver, {.path = path});
             if (state == PlaybackState::paused) {
                 enter_idle_state(controller, driver, state);
             } else {
                 (void)state_is(controller, PlaybackState::stopped);
                 if (state == PlaybackState::playing) {
-                    (void)settle(controller, send(controller, PlaybackCommand::play));
+                    (void)perform(controller, PlaybackCommand::play);
                 }
             }
             const auto before = controller.snapshot();
@@ -2333,8 +2210,7 @@ void test_window_shutdown()
             expect("Win32 shutdown settles every receipt", closed.settled, closed.accepted);
             // WM_QUIT during playback ends the request like Stop, not as a driver fault.
             expect(quit ? "WM_QUIT does not report a driver fault" : "WM_CLOSE does not report a callback watchdog fault",
-                static_cast<int>(closed.result),
-                static_cast<int>(state == PlaybackState::paused ? wavplay::playback::PlaybackResult::paused : wavplay::playback::PlaybackResult::stopped));
+                closed.result, state == PlaybackState::paused ? PlaybackResult::paused : PlaybackResult::stopped);
             driver.check_closed();
         }
     }
@@ -2344,15 +2220,16 @@ void test_window_shutdown()
 // follows is a rejected second Close, yet its bounds are the ones to save.
 void test_owner_close_keeps_window_save()
 {
+    TempFile audio;
+    const auto* audio_path = audio.write(wave({pcm16(2, 48000), pcm16_ramp(2, 100)}));
     for (const bool quit : {false, true}) {
-        TempFile audio, configuration;
-        const std::string original = "[General]\nSelectedDevice={76543210-89AB-CDEF-8123-456789ABCDEF}\n";
-        const auto settings_path = configuration.write(Bytes(original.begin(), original.end()));
+        TempFile configuration;
+        const auto settings_path = configuration.write_text(general_ini());
         ControllerDriver driver;
         CallGate teardown;
         driver.on_release = [&] { teardown.block(); };
-        PlaybackController controller(CLSID{}, audio.write(wave({pcm16(2, 48000), pcm16_ramp(2, 100)})),
-            driver.activation(), {}, {}, settings_path);
+        auto controller = make_controller(driver,
+            {.clsid = CLSID{}, .path = audio_path, .settings = {}, .settings_path = settings_path});
         ReleaseGate release{teardown};
         const auto before = state_is(controller, PlaybackState::stopped);
         const auto posted = quit ? PostThreadMessageW(driver.owner_thread, WM_QUIT, 0, 0) :
@@ -2384,22 +2261,21 @@ void test_rate_refusal_result()
     TempFile file;
     ControllerDriver driver;
     driver.can_rate_result = ASE_NoClock;
-    PlaybackController controller(selected, file.write(wave({pcm16(2, 44100), pcm16_ramp(2, 3 * ControllerDriver::block)})),
-        driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver,
+        {.path = file.write(wave({pcm16(2, 44100), pcm16_ramp(2, 3 * ControllerDriver::block)}))});
     (void)state_is(controller, PlaybackState::stopped);
     (void)send(controller, PlaybackCommand::play);
     const auto failed = state_is(controller, PlaybackState::failed);
-    expect("refused rate result", static_cast<int>(failed.result),
-        static_cast<int>(wavplay::playback::PlaybackResult::first_rate_rejected));
+    expect("refused rate result", failed.result, PlaybackResult::first_rate_rejected);
     const auto closed = close(controller);
-    expect("refused rate result after Close", static_cast<int>(closed.result),
-        static_cast<int>(wavplay::playback::PlaybackResult::first_rate_rejected));
+    expect("refused rate result after Close", closed.result, PlaybackResult::first_rate_rejected);
     expect("no rate set after refusal", driver.set_rates.size(), 0);
     expect("no buffers after refusal", driver.creates, 0);
 }
+
 void expect_same_snapshot(const PlaybackSnapshot& copied, const PlaybackSnapshot& value)
 {
-    expect("refreshed state", static_cast<int>(copied.state), static_cast<int>(value.state));
+    expect("refreshed state", copied.state, value.state);
     expect("refreshed revision", copied.revision, value.revision);
     expect("refreshed non-progress revision", copied.state_revision, value.state_revision);
     expect("refreshed accepted receipts", copied.accepted, value.accepted);
@@ -2420,7 +2296,7 @@ void expect_same_snapshot(const PlaybackSnapshot& copied, const PlaybackSnapshot
             copied.window->width == value.window->width && copied.window->height == value.window->height &&
             copied.window->maximized == value.window->maximized)));
     expect("refreshed requested width", copied.requested_buffer_frames, value.requested_buffer_frames);
-    expect("refreshed result", static_cast<int>(copied.result), static_cast<int>(value.result));
+    expect("refreshed result", copied.result, value.result);
     const auto& copied_diagnostics = copied.diagnostics;
     const auto& diagnostics = value.diagnostics;
     expect("refreshed current segment", copied_diagnostics.current_segment, diagnostics.current_segment);
@@ -2467,21 +2343,20 @@ void test_snapshot_refresh_into_existing_object()
     TempFile first, second, list, configuration;
     const auto ap = first.write(wave({pcm16(2, 48000), pcm16_ramp(2, 3 * ControllerDriver::block, 1)}));
     const auto bp = second.write(wave({pcm16(2, 48000), pcm16_ramp(2, 2 * ControllerDriver::block, 301)}));
-    const std::string text = "[General]\nSelectedDevice={76543210-89AB-CDEF-8123-456789ABCDEF}\n"
-        "[Device.{76543210-89AB-CDEF-8123-456789ABCDEF}]\nName=A device label longer than a short string\n"
-        "BufferSize=48\nStartSilence=0\n[Window]\nX=10\nY=20\nWidth=640\nHeight=480\n";
+    const auto settings_path = configuration.write_text(general_ini() +
+        device_ini("Name=A device label longer than a short string\nBufferSize=48\nStartSilence=0\n"
+            "[Window]\nX=10\nY=20\nWidth=640\nHeight=480\n"));
     ControllerDriver driver;
     CallGate releasing;
     driver.on_release = [&] { releasing.block(); };
-    PlaybackController controller(CLSID{}, L"", driver.activation(), {}, {},
-        configuration.write(Bytes(text.begin(), text.end())), write_playlist(list, {ap, bp}));
+    auto controller = make_controller(driver, {
+        .clsid = CLSID{}, .settings = {}, .settings_path = settings_path, .playlist_path = list.write_playlist({ap, bp})
+    });
     ReleaseGate release{releasing};
     (void)state_is(controller, PlaybackState::stopped);
     expect_true("completion query does not confuse stopped with closed", !controller.closed());
     (void)send(controller, PlaybackCommand::play);
-    (void)await(controller, [](const auto& state) {
-        return state.state == PlaybackState::stopped && state.result == PlaybackResult::completed;
-    }, &driver);
+    (void)await_playlist_completed(controller, driver);
     first.write(Bytes{'b', 'a', 'd'}); // The finished run no longer holds the first item.
     const auto refused = settle(controller, controller.select_track(0));
     expect_true("the compared snapshot carries a refusal, records, a long name and a window",
@@ -2526,8 +2401,7 @@ void test_command_state_during_pending_operations()
         if (call == MockAsio::Call::stop) { stopping.block(); }
     };
     driver.on_release = [&] { releasing.block(); };
-    PlaybackController controller(selected,
-        file.write(wave({pcm16(2, rate), pcm16_ramp(2, 3 * rate)})), driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver, {.path = file.write(wave({pcm16(2, rate), pcm16_ramp(2, 3 * rate)}))});
     ReleaseGate release_start{starting}, release_stop{stopping}, release_driver{releasing};
     const auto idle = state_is(controller, PlaybackState::stopped);
     expect_command_state(controller, idle);
@@ -2543,8 +2417,7 @@ void test_command_state_during_pending_operations()
 
     // Advance within the initial two-second fill; no producer scheduling race
     // or wall-clock playback is needed to publish a nonzero position.
-    for (unsigned index = 0; index < 100; ++index) { driver.pulse(); }
-    wavplay::playback::wake_playback_control();
+    pulse_and_wake(driver, 100);
     const auto progressed = await(controller, [](const auto& state) { return state.position_frames >= rate; });
     expect_command_state(controller, progressed);
 
@@ -2577,19 +2450,21 @@ void test_display_snapshot_refresh()
     constexpr std::uint32_t rate = 48000;
     const auto first_path = first.write(wave({pcm16(2, rate), pcm16_ramp(2, rate + rate / 4 + 13)}));
     const auto second_path = second.write(wave({pcm16(2, rate), pcm16_ramp(2, rate * 3 + 29)}));
-    const std::string text = "[General]\nSelectedDevice={76543210-89AB-CDEF-8123-456789ABCDEF}\n"
-        "[Device.{76543210-89AB-CDEF-8123-456789ABCDEF}]\nName=A device label retained across progress\n"
-        "BufferSize=480\nStartSilence=0\n[Window]\nX=10\nY=20\nWidth=640\nHeight=480\n";
+    const auto settings_path = configuration.write_text(general_ini() +
+        device_ini("Name=A device label retained across progress\nBufferSize=480\nStartSilence=0\n"
+            "[Window]\nX=10\nY=20\nWidth=640\nHeight=480\n"));
     ControllerDriver driver(false, 480);
     driver.preroll_switches = 0;
-    PlaybackController controller(CLSID{}, L"", driver.activation(), {}, {},
-        configuration.write(Bytes(text.begin(), text.end())), write_playlist(list, {first_path, second_path}));
+    auto controller = make_controller(driver, {
+        .clsid = CLSID{}, .settings = {}, .settings_path = settings_path,
+        .playlist_path = list.write_playlist({first_path, second_path})
+    });
     (void)state_is(controller, PlaybackState::stopped);
     PlaybackSnapshot view;
     expect_true("the first display refresh copies the full state", !controller.refresh_snapshot(view, 0));
     expect_same_snapshot(view, controller.snapshot());
     const auto idle_revision = view.revision;
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     expect_true("starting playback copies the full state", !controller.refresh_snapshot(view, idle_revision));
     expect_same_snapshot(view, controller.snapshot());
     const auto rendered = view.revision;
@@ -2597,8 +2472,7 @@ void test_display_snapshot_refresh()
 
     // Stay within the initial two-second fill, including the later same-rate
     // boundary. This test must not depend on the producer winning a refill race.
-    for (unsigned index = 0; index < 100; ++index) { driver.pulse(); }
-    wavplay::playback::wake_playback_control();
+    pulse_and_wake(driver, 100);
     (void)await(controller, [](const auto& state) { return state.position_frames >= rate; });
     expect_true("same-track progress copies only its scalar fields", controller.refresh_snapshot(view, rendered));
     expect_same_snapshot(view, controller.snapshot());
@@ -2621,8 +2495,7 @@ void test_display_snapshot_refresh()
     expect_true("selection leaves the current track alone", view.current_index == 0 && view.selected_index == 1);
     previous = view.revision;
     const auto state_revision = view.state_revision;
-    for (unsigned index = 0; index < 30; ++index) { driver.pulse(); }
-    wavplay::playback::wake_playback_control();
+    pulse_and_wake(driver, 30);
     (void)await(controller, [](const auto& state) { return state.current_index == 1; });
     expect_true("a same-rate track boundary requires a full refresh", !controller.refresh_snapshot(view, previous));
     expect_same_snapshot(view, controller.snapshot());
@@ -2630,11 +2503,11 @@ void test_display_snapshot_refresh()
     expect("the new track supplies its own duration", view.frame_count, rate * 3 + 29);
 
     previous = view.revision;
-    (void)settle(controller, send(controller, PlaybackCommand::pause), &driver);
+    (void)perform(controller, PlaybackCommand::pause, &driver);
     expect_true("Pause requires a full refresh", !controller.refresh_snapshot(view, previous));
     expect_same_snapshot(view, controller.snapshot());
     previous = view.revision;
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     expect_true("Resume requires a full refresh", !controller.refresh_snapshot(view, previous));
     expect_same_snapshot(view, controller.snapshot());
     previous = view.revision;
@@ -2661,10 +2534,10 @@ void test_display_snapshot_with_diagnostic_history()
     }
     ControllerDriver driver(false, 480);
     driver.preroll_switches = 0;
-    PlaybackController controller(selected, L"", driver.activation(), {.start_silence = 0ms}, {}, {},
-        write_playlist(list, {paths[0], paths[1], paths[2], paths[3]}));
+    auto controller = make_controller(driver,
+        {.playlist_path = list.write_playlist({paths[0], paths[1], paths[2], paths[3]})});
     (void)state_is(controller, PlaybackState::stopped);
-    auto view = settle(controller, send(controller, PlaybackCommand::play));
+    auto view = perform(controller, PlaybackCommand::play);
     for (std::size_t index = 1; index < paths.size(); ++index) {
         const auto rendered = view.revision;
         (void)await(controller, [index](const auto& state) {
@@ -2678,8 +2551,7 @@ void test_display_snapshot_with_diagnostic_history()
     expect("allocation history grows beyond the two initial slots", view.diagnostics.segments.size(), 4);
     expect_command_state(controller, view);
     const auto rendered = view.revision;
-    for (unsigned index = 0; index < 100; ++index) { driver.pulse(); }
-    wavplay::playback::wake_playback_control();
+    pulse_and_wake(driver, 100);
     (void)await(controller, [rate = rates.back()](const auto& state) { return state.position_frames >= rate; });
     expect_true("steady progress reuses the complete diagnostic history", controller.refresh_snapshot(view, rendered));
     expect_same_snapshot(view, controller.snapshot());
@@ -2700,26 +2572,18 @@ void test_display_snapshot_with_diagnostic_history()
 
 void test_change_listener()
 {
-    struct Counter {
-        std::atomic<std::uint64_t> calls{}, last{};
-        static void changed(void* context, std::uint64_t revision) noexcept
-        {
-            auto& self = *static_cast<Counter*>(context);
-            self.calls.fetch_add(1, std::memory_order_relaxed);
-            self.last.store(revision, std::memory_order_relaxed);
-        }
-    } counter;
+    ListenerCounter counter;
     const auto data = pcm16_ramp(2, 3 * ControllerDriver::block, 0x1357);
     TempFile file;
     ControllerDriver driver;
-    PlaybackController controller(selected, file.write(wave({pcm16(2, 48000), data})), driver.activation(),
-        {.start_silence = 0ms}, {Counter::changed, &counter});
+    auto controller = make_controller(driver,
+        {.path = file.write(wave({pcm16(2, 48000), data})), .listener = counter.listener()});
     (void)state_is(controller, PlaybackState::stopped);
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     const auto closed = close(controller);
     // Each revision after the initial one is announced once, the final closed revision included.
-    expect("listener calls", counter.calls.load(), closed.revision - 1);
-    expect("listener saw the final revision", counter.last.load(), closed.revision);
+    expect("listener calls", counter.changes.load(), closed.revision - 1);
+    expect("listener saw the final revision", counter.last_change.load(), closed.revision);
 }
 
 // Starts, accepts a same-track selection, plays past the first whole second
@@ -2728,30 +2592,15 @@ void test_change_listener()
 void check_progress_listener(bool progress_member)
 {
     expect("an unpublished snapshot has no state revision", PlaybackSnapshot{}.state_revision, 0);
-    struct Counter {
-        std::atomic<std::uint64_t> changes{}, progress{}, last_change{}, last_progress{};
-        static void changed(void* context, std::uint64_t revision) noexcept
-        {
-            auto& self = *static_cast<Counter*>(context);
-            self.changes.fetch_add(1, std::memory_order_relaxed);
-            self.last_change.store(revision, std::memory_order_relaxed);
-        }
-        static void progressed(void* context, std::uint64_t revision) noexcept
-        {
-            auto& self = *static_cast<Counter*>(context);
-            self.progress.fetch_add(1, std::memory_order_relaxed);
-            self.last_progress.store(revision, std::memory_order_relaxed);
-        }
-    } counter;
+    ListenerCounter counter;
     TempFile file;
     constexpr std::uint32_t rate = 48000;
     const auto path = file.write(wave({pcm16(2, rate), pcm16_ramp(2, rate * 3)}));
     ControllerDriver driver(false, 480);
     driver.preroll_switches = 0;
-    PlaybackController controller(selected, path, driver.activation(), {.start_silence = 0ms},
-        {Counter::changed, &counter, progress_member ? &Counter::progressed : nullptr});
+    auto controller = make_controller(driver, {.path = path, .listener = counter.listener(progress_member)});
     (void)state_is(controller, PlaybackState::stopped);
-    const auto started = settle(controller, send(controller, PlaybackCommand::play));
+    const auto started = perform(controller, PlaybackCommand::play);
     expect("initialization and start are not progress", counter.progress.load(), 0);
     expect("the start went to the change listener", counter.last_change.load(), started.revision);
     expect("start stamps its non-progress revision", started.state_revision, started.revision);
@@ -2762,11 +2611,10 @@ void check_progress_listener(bool progress_member)
     expect_true("same-track selection is accepted during playback", selection_receipt != 0);
     const auto selection = settle(controller, selection_receipt);
     expect("selection stamps its non-progress revision", selection.state_revision, selection.revision);
-    for (unsigned index = 0; index < 100; ++index) { driver.pulse(); }
-    wavplay::playback::wake_playback_control();
+    pulse_and_wake(driver, 100);
     const auto progressed = await(controller, [](const auto& state) { return state.position_frames >= rate; });
     // Nothing but the new whole second changed this revision.
-    expect("progress advances the revision", static_cast<int>(progressed.revision > selection.revision), 1);
+    expect_true("progress advances the revision", progressed.revision > selection.revision);
     expect("progress retains a coalesced state publication", progressed.state_revision, selection.state_revision);
     expect_true("a skipped state notification cannot look like progress alone",
         progressed.state_revision != started.state_revision);
@@ -2805,16 +2653,16 @@ void test_controller_claim_and_implicit_close()
         PlaybackController rejected(selected, path, nullptr, {.start_silence = 0ms});
     });
     {
-        PlaybackController controller(selected, path, driver.activation(), {.start_silence = 0ms});
+        auto controller = make_controller(driver, {.path = path});
         (void)state_is(controller, PlaybackState::stopped);
         expect_throw<std::logic_error>("a second controller cannot borrow the global ASIO loop", [&] {
-            PlaybackController rejected(selected, path, driver.activation(), {.start_silence = 0ms});
+            (void)make_controller(driver, {.path = path});
         });
-        (void)settle(controller, send(controller, PlaybackCommand::play));
+        (void)perform(controller, PlaybackCommand::play);
     } // Destruction must stop and join without an explicit Close.
     driver.check_closed();
     {
-        PlaybackController controller(selected, path, driver.activation(), {.start_silence = 0ms});
+        auto controller = make_controller(driver, {.path = path});
         (void)state_is(controller, PlaybackState::stopped);
         (void)close(controller);
     }
@@ -2826,10 +2674,9 @@ void test_callback_watchdog_under_control_flood()
 {
     TempFile file;
     ControllerDriver driver;
-    PlaybackController controller(selected,
-        file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver, {.path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}))});
     (void)state_is(controller, PlaybackState::stopped);
-    (void)settle(controller, send(controller, PlaybackCommand::play));
+    (void)perform(controller, PlaybackCommand::play);
     {
         std::jthread commands([&](std::stop_token stop) {
             while (!stop.stop_requested()) {
@@ -2838,8 +2685,7 @@ void test_callback_watchdog_under_control_flood()
             }
         });
         const auto failed = state_is(controller, PlaybackState::failed); // Deliberately no pulses.
-        expect("command wakes do not conceal a dead callback clock", static_cast<int>(failed.result),
-            static_cast<int>(wavplay::playback::PlaybackResult::driver_error));
+        expect("command wakes do not conceal a dead callback clock", failed.result, PlaybackResult::driver_error);
     }
     (void)close(controller);
     expect("control flood never restarts stalled playback", driver.starts, 1);
@@ -2854,8 +2700,7 @@ void test_command_burst_wake_coalescing()
     driver.on_call = [&](MockAsio::Call call) {
         if (call == MockAsio::Call::start) { startup.block(); }
     };
-    PlaybackController controller(selected,
-        file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver, {.path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}))});
     ReleaseGate release{startup};
     (void)state_is(controller, PlaybackState::stopped);
     (void)send(controller, PlaybackCommand::play);
@@ -2884,13 +2729,13 @@ void test_command_burst_wake_coalescing()
 
 void test_active_command_batches_without_callbacks()
 {
+    TempFile file;
+    const auto* path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}));
     for (unsigned iteration = 0; iteration < 8; ++iteration) {
-        TempFile file;
         ControllerDriver driver;
-        PlaybackController controller(selected,
-            file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+        auto controller = make_controller(driver, {.path = path});
         (void)state_is(controller, PlaybackState::stopped);
-        (void)settle(controller, send(controller, PlaybackCommand::play));
+        (void)perform(controller, PlaybackCommand::play);
         const auto deadline = std::chrono::steady_clock::now() + hang_budget(500ms);
         std::uint64_t last{};
         // More requests than fit in one queue/batch. No driver pulse may help
@@ -2910,7 +2755,7 @@ void test_active_command_batches_without_callbacks()
             (void)controller.wait_for_change(state.revision, 1ms);
         }
         const auto closed = close(controller);
-        expect("control batches do not wait for the callback watchdog", static_cast<int>(closed.faulted()), 0);
+        expect_true("control batches do not wait for the callback watchdog", !closed.faulted());
         expect("control batches do not restart audio", driver.starts, 1);
         driver.check_closed();
     }
@@ -2927,8 +2772,7 @@ void test_idle_message_fairness()
         initialization.block();
     };
     driver.on_release = [&] { probe.detach(); };
-    PlaybackController controller(selected,
-        file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)})), driver.activation(), {.start_silence = 0ms});
+    auto controller = make_controller(driver, {.path = file.write(wave({pcm16(2, 48000), pcm16_ramp(2, 1000, 1)}))});
     ReleaseGate release{initialization};
     initialization.wait();
     probe.inspect = [&] { return controller.snapshot().settled; };
@@ -2949,14 +2793,14 @@ void test_audition_preflight()
 {
     ControllerDriver driver;
     expect_throw<std::invalid_argument>("unknown controller scenario is refused before driver activation", [&] {
-        audition_asio_controller(selected_text, L"unused.wav", L"unknown", driver.activation());
+        audition_asio_controller(selected_clsid, L"unused.wav", L"unknown", driver.activation());
     });
     struct Input { std::uint8_t channels; std::uint32_t rate; std::size_t frames; };
     for (const auto input : {Input{2, 48000, 48000}, Input{2, 44100, 6 * 44100}, Input{1, 48000, 6 * 48000}}) {
         TempFile file;
         const auto path = file.write(wave({pcm16(input.channels, input.rate), pcm16_ramp(input.channels, input.frames, 1)}));
         expect_throw<std::invalid_argument>("unsuitable controller audition source is refused before activation", [&] {
-            audition_asio_controller(selected_text, path, L"pause-resume", driver.activation());
+            audition_asio_controller(selected_clsid, path, L"pause-resume", driver.activation());
         });
     }
     expect("audition preflight never activates the driver", driver.activations, 0);
@@ -2991,7 +2835,7 @@ void test_audition_scenario(const wchar_t* scenario, bool fault_on_close = false
                 }
             }
         });
-        const auto audition = [&] { audition_asio_controller(selected_text, path, scenario, driver.activation()); };
+        const auto audition = [&] { audition_asio_controller(selected_clsid, path, scenario, driver.activation()); };
         if (fault_on_close) {
             expect_throw<std::runtime_error>("audition reports a driver fault during Close", audition);
         } else {
@@ -3003,8 +2847,8 @@ void test_audition_scenario(const wchar_t* scenario, bool fault_on_close = false
     expect("audition starts only the requested runs", driver.starts, repeated ? 2 : 1);
     expect("audition stops every started run", driver.stops, driver.starts);
     expect("audition disposes every created allocation", driver.disposals, driver.creates);
-    expect("audition restores the original clock", static_cast<int>(driver.sample_rate == 44100), 1);
-    expect("audition close fault was injected", static_cast<int>(injected), static_cast<int>(fault_on_close));
+    expect_true("audition restores the original clock", driver.sample_rate == 44100);
+    expect("audition close fault was injected", injected, fault_on_close);
     driver.check_closed();
 }
 
@@ -3036,14 +2880,7 @@ std::chrono::duration<double, std::milli> sleep_granularity()
 // with its drain.
 void check_progress_at_default_timer()
 {
-    struct Counter {
-        std::atomic<std::uint64_t> progress{};
-        static void changed(void*, std::uint64_t) noexcept {}
-        static void progressed(void* context, std::uint64_t) noexcept
-        {
-            static_cast<Counter*>(context)->progress.fetch_add(1, std::memory_order_relaxed);
-        }
-    } counter;
+    ListenerCounter counter;
     constexpr std::uint32_t rate = 48000;
     constexpr long width = 4096;
     constexpr std::uint64_t seconds = 9;
@@ -3051,8 +2888,7 @@ void check_progress_at_default_timer()
     const auto path = file.write(wave({pcm16(2, rate), pcm16_ramp(2, rate * seconds)}));
     ControllerDriver driver(false, width);
     driver.preroll_switches = 0;
-    PlaybackController controller(selected, path, driver.activation(), {.start_silence = 0ms},
-        {Counter::changed, &counter, Counter::progressed});
+    auto controller = make_controller(driver, {.path = path, .listener = counter.listener(true)});
     (void)state_is(controller, PlaybackState::stopped);
     PlaybackSnapshot completed;
     {
@@ -3066,7 +2902,7 @@ void check_progress_at_default_timer()
                 }
             }
         });
-        (void)settle(controller, send(controller, PlaybackCommand::play));
+        (void)perform(controller, PlaybackCommand::play);
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2 * seconds + 5);
         // Real time, not scaled: the clock paces the run in every build.
         const auto follow = [&](auto done, const char* phase) {
@@ -3094,10 +2930,10 @@ void check_progress_at_default_timer()
         expect("every whole second is published once (publications and the second shown)", published, second);
         completed = follow([](const auto& state) { return state.state == PlaybackState::completed; }, "completion");
     }
-    expect("the track completes", static_cast<int>(completed.result), static_cast<int>(PlaybackResult::completed));
+    expect("the track completes", completed.result, PlaybackResult::completed);
     expect("the completed track shows its last frame", completed.position_frames, completed.frame_count);
     const auto closed = close(controller);
-    expect("closing keeps a clean result", static_cast<int>(closed.faulted()), 0);
+    expect_true("closing keeps a clean result", !closed.faulted());
     expect("one run", driver.starts, 1);
     driver.check_closed();
 }
