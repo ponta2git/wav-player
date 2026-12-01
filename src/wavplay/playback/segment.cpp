@@ -100,7 +100,7 @@ class SegmentRunner {
 public:
     SegmentRunner(IASIO& driver, stream::PrefetchRing& queue, PlaybackSignal::Token token,
         std::chrono::milliseconds start_silence, SegmentControl& control, long output_pair)
-        : driver_(driver), queue_(queue), signal_(notifications()), token_(token), control_(control),
+        : driver_(driver), queue_(queue), token_(token), control_(control),
           renderer_(queue, token, start_silence, control), width_(renderer_->width()), output_pair_(output_pair)
     {
         // Only setup maps the physical outputs; callback copying remains pair-local.
@@ -123,12 +123,13 @@ public:
 
     PlaybackResult run(std::optional<BufferSetup>* setup)
     {
+        auto& signal = notifications();
         if (!continue_playback()) {
-            return signal_.result();
+            return signal.result();
         }
         check_rate(driver_);
         if (!continue_playback()) {
-            return signal_.result();
+            return signal.result();
         }
         create_buffers();
         try {
@@ -139,7 +140,7 @@ public:
                 }
             }
         } catch (...) {
-            signal_.invalidate(token_, PlaybackResult::driver_error);
+            signal.invalidate(token_, PlaybackResult::driver_error);
             if (callback_routing::detach()) {
                 // stop failed with live buffers. Retire all asynchronous writes
                 // before the driver can free them, including a copy already in flight.
@@ -154,14 +155,13 @@ public:
             throw;
         }
         asio::throw_if_error(driver_.disposeBuffers(), "ASIO disposeBuffers failed");
-        control_.accept_stop(signal_, token_);
-        return signal_.result();
+        control_.accept_stop(signal, token_);
+        return signal.result();
     }
 
 private:
     IASIO& driver_;
     stream::PrefetchRing& queue_;
-    PlaybackSignal& signal_;
     const PlaybackSignal::Token token_;
     SegmentControl& control_;
     core::ResidentObject<SegmentRenderer> renderer_;
@@ -199,13 +199,13 @@ private:
     // at every setup/wait boundary. Driver calls can dispatch reentrant messages.
     void poll_control_requests() noexcept
     {
-        control_.poll(signal_, token_);
+        control_.poll(notifications(), token_);
     }
 
     [[nodiscard]] bool continue_playback() noexcept
     {
         poll_control_requests();
-        return signal_.snapshot() == token_;
+        return notifications().snapshot() == token_;
     }
 
     void prepare_outputs(std::optional<BufferSetup>* setup)
@@ -241,12 +241,13 @@ private:
         if (!continue_playback()) {
             return false;
         }
+        auto& signal = notifications();
         if (renderer_->prefill() == stream::BlockStatus::read_error) {
             // The producer failed between priming and prefill: a read error, not a driver fault.
-            signal_.finish(token_, PlaybackResult::read_error);
+            signal.finish(token_, PlaybackResult::read_error);
             return false;
         }
-        return signal_.snapshot() == token_;
+        return signal.snapshot() == token_;
     }
 
     void start_and_stop()
@@ -265,7 +266,7 @@ private:
             play_out_driver_queue();
             callback_routing::set_streaming(false);
         } else {
-            signal_.invalidate(token_, PlaybackResult::driver_error);
+            notifications().invalidate(token_, PlaybackResult::driver_error);
         }
         // Even a failed start can have launched a writer.
         const auto stop_error = driver_.stop();
@@ -286,6 +287,7 @@ private:
     void wait_for_stop() noexcept
     {
         // start() has returned: each watchdog period must now see a buffer switch.
+        auto& signal = notifications();
         const auto progress_interval = control_wake_period(width_, queue_.info().format.sample_rate);
         const auto timeout = std::max(progress_interval, block_periods<std::chrono::milliseconds>(
             switch_watchdog_periods, width_, queue_.info().format.sample_rate));
@@ -295,24 +297,24 @@ private:
         // Switches during start() do not count: the first period starts here.
         auto seen = renderer_->switches();
         for (;;) {
-            control_.accept_stop(signal_, token_);
-            if (signal_.snapshot() != token_) {
+            control_.accept_stop(signal, token_);
+            if (signal.snapshot() != token_) {
                 return;
             }
             // Normal buffers already wake once per progress interval for the
             // watchdog. Only unusually long blocks need an earlier progress wake;
             // that wake must never postpone the callback watchdog's own deadline.
-            const auto wake = signal_.wait_until(control_.observer.poll ?
+            const auto wake = signal.wait_until(control_.observer.poll ?
                 std::min(deadline, progress_deadline) : deadline);
             poll_control_requests();
-            end_interrupted_wait(signal_, token_, wake); // Includes a quit request racing the final drain.
+            end_interrupted_wait(signal, token_, wake); // Includes a quit request racing the final drain.
             if (wake == core::WaitResult::timed_out) {
                 const auto now = std::chrono::steady_clock::now();
                 if (now >= deadline) {
                     // One reading per deadline: the period needs a switch after the previous reading.
                     const auto count = renderer_->switches();
                     if (count == seen) {
-                        signal_.finish(token_, PlaybackResult::driver_error);
+                        signal.finish(token_, PlaybackResult::driver_error);
                     }
                     seen = count;
                     // An unrelated control wake is not evidence of a live driver.
@@ -329,18 +331,19 @@ private:
     // silence for two more block periods of wall time before stopping.
     void play_out_driver_queue() noexcept
     {
+        auto& signal = notifications();
         const auto linger = block_periods<std::chrono::nanoseconds>(
             driver_queue_linger_periods, width_, queue_.info().format.sample_rate);
         const auto deadline = std::chrono::steady_clock::now() + linger;
         for (;;) {
-            control_.accept_stop(signal_, token_);
-            const auto result = signal_.result();
+            control_.accept_stop(signal, token_);
+            const auto result = signal.result();
             if (result != PlaybackResult::completed && result != PlaybackResult::paused) {
                 return;
             }
-            const auto wake = signal_.wait_until(deadline);
+            const auto wake = signal.wait_until(deadline);
             poll_control_requests();
-            end_interrupted_wait(signal_, token_, wake); // WM_QUIT stays posted for the outer loop.
+            end_interrupted_wait(signal, token_, wake); // WM_QUIT stays posted for the outer loop.
             if (wake != core::WaitResult::signaled) {
                 return;
             }

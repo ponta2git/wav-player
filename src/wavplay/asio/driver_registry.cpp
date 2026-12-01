@@ -1,6 +1,5 @@
 #include "wavplay/asio/driver_registry.h"
 
-#include "wavplay/asio/asio_sdk.h"
 #include "wavplay/core/win32.h"
 
 #include <objbase.h>

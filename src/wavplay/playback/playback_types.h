@@ -8,11 +8,13 @@
 namespace wavplay::playback {
 
 // Why a playback request (or its current segment) stopped. playing is the
-// in-progress value; every other value is a terminal reason.
+// in-progress value; every other value is a terminal reason, grouped by
+// priority class (clean stops, track refusals, reinitialization, fatal faults).
 enum class PlaybackResult {
-    playing, completed, underrun, read_error, driver_error,
-    next_rate_rejected, next_track_rejected, first_rate_rejected, paused, stopped,
-    reinitialize_required
+    playing, completed, paused, stopped,
+    next_rate_rejected, next_track_rejected,
+    reinitialize_required,
+    first_rate_rejected, underrun, read_error, driver_error
 };
 
 [[nodiscard]] constexpr bool is_track_refusal(PlaybackResult result) noexcept

@@ -106,20 +106,18 @@ void sample_rate_changed(ASIOSampleRate rate) noexcept
 
 long asio_message(long selector, long value, void*, double*) noexcept
 {
-    const auto observed = callback_signal().snapshot();
     if (selector == kAsioEngineVersion) {
         return 2;
     }
-    const long request = selector == kAsioSelectorSupported ? value : selector;
-    const bool supported = request == kAsioSelectorSupported || request == kAsioEngineVersion ||
-        request == kAsioResetRequest || request == kAsioOverload;
     if (selector == kAsioSelectorSupported) {
-        return supported;
+        return value == kAsioSelectorSupported || value == kAsioEngineVersion ||
+            value == kAsioResetRequest || value == kAsioOverload;
     }
+    const bool supported = selector == kAsioResetRequest || selector == kAsioOverload;
     if (supported || selector == kAsioBufferSizeChange || selector == kAsioResyncRequest ||
         selector == kAsioLatenciesChanged) {
         // A driver can report a dropped block while stop or dispose is finishing the drain.
-        callback_signal().invalidate(observed,
+        callback_signal().invalidate(callback_signal().snapshot(),
             selector == kAsioOverload ? PlaybackResult::underrun :
             selector == kAsioResetRequest || selector == kAsioBufferSizeChange ?
                 PlaybackResult::reinitialize_required : PlaybackResult::driver_error);
