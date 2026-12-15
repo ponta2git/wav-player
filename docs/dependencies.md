@@ -1,35 +1,32 @@
 # 依存とライセンス
 
-WAV Playerの公開物は自作のソース一式。ビルドに必要なSDKは各自が取得し、ビルド後の実行ファイルと再生用フォルダーはローカルで使う。
+公開するのは WAV Player の自作ソース一式。SDK は各自で取得し、実行ファイルはローカルでビルドする。
 
 ## 開発環境
 
-| 場所 | 必要なもの |
-|---|---|
-| ビルドPC | Visual Studio 2026安定版、MSVC v145、Windows SDK 10.0.26100.0、Steinberg ASIO SDK 2.3.4。ツールチェーンとSDKはリポジトリには同梱しない。 |
-| 再生PC | [動作環境](../README.md#必要な環境)を満たすWindowsと、使う機器のx64 ASIOドライバー。Visual StudioとSDKのインストールは不要。 |
+[必要な環境](../README.md#必要な環境)と[インストール構成](../.vsconfig)を参照。ビルド PC には Visual Studio 2026 安定版（MSVC v145）、Windows SDK 10.0.26100.0、ASIO SDK 2.3.4 を用意する。再生 PC に必要なのは対象 OS と CPU、機器の x64 ASIO ドライバー。
 
 ## ASIO SDKの取得
 
-リポジトリ直下で初回に `build.cmd -FetchSdk` を実行する。[取得スクリプト](../scripts/fetch-asio-sdk.ps1)が公式ZIPのSHA-256を照合し、`external/asiosdk/` へ展開する。SDKがすでにあれば `build.cmd` を使う。`-FetchSdk` は既存の展開先を上書きしない。[ビルド手順](../README.md#ビルド)
-
-| 公式ZIP | バイト数 | SHA-256 |
+| [Steinberg 配布元](https://www.steinberg.net/developers/asiosdk-open/)の ZIP | バイト数 | SHA-256 |
 |---|---:|---|
 | [ASIO-SDK_2.3.4_2025-10-15.zip](https://download.steinberg.net/sdk_downloads/ASIO-SDK_2.3.4_2025-10-15.zip) | 8,910,208 | `D5EBF0C20DD2C5F43771FD0C1418F4B361BF52434EE670097CFA6B3A335E2ECA` |
 
-手動配置では同じZIPのハッシュを確認し、`ASIOSDK/` の**中身**をコピーする。配置後に `external/asiosdk/common/iasiodrv.h` が見えることを確かめる。ZIPと展開先はGit管理外とし、SDK更新時は取得スクリプト、CI、記載した版とハッシュを同じ変更でそろえる。[SteinbergのSDK配布ページ](https://www.steinberg.net/developers/asiosdk-open/)
+- **自動取得**　リポジトリ直下で `build.cmd -FetchSdk` を実行する。[取得スクリプト](../scripts/fetch-asio-sdk.ps1)がハッシュを照合し、`external/asiosdk/` に展開する。既存の展開先は上書きしない。配置済みなら [`build.cmd`](../README.md#ビルド) を使う。
+- **手動配置**　同じ ZIP のハッシュを照合し、`ASIOSDK/` の中身をコピーする。`external/asiosdk/common/iasiodrv.h` があることを確認する。
+- **更新**　ZIP と展開先は Git 管理外とし、取得スクリプト・CI・上表の版とハッシュを同時に更新する。
 
 ## ライセンスの範囲
 
 | 対象 | 適用する条件 |
 |---|---|
-| 自作のソースコード・スクリプト・文書・設定・ビルド定義 | GNU GPL version 3 only（`GPL-3.0-only`）。[ライセンス本文](../LICENSE) |
-| ASIO SDK | このプロジェクトはGPLv3の選択肢を使う。取得したSDKの `LICENSE.txt`、`common/LICENSE.txt` と各ファイルの個別表記を確認し、元の著作権・ライセンス・免責表示を保持する。ASIOはSteinbergの商標で、製品名はWAV Playerとする。 |
-| Visual Studio、Windows SDK、Microsoftのランタイム、機器ドライバー | 各権利者の条件に従う。MSVC標準ライブラリのヘッダーなどに個別のライセンス表記があれば、その表記に従う。 |
+| 自作のソースコード・スクリプト・文書・設定・ビルド定義 | [GNU GPL version 3 only](../LICENSE)（`GPL-3.0-only`） |
+| ASIO SDK | GPLv3 を選択。`LICENSE.txt`、`common/LICENSE.txt`、各ファイルの個別表記を確認し、著作権・ライセンス・免責表示を保持する。ASIO は Steinberg の商標で、製品名は WAV Player とする |
+| Visual Studio、Windows SDK、Microsoft のランタイム、機器ドライバー | 各権利者の条件と、MSVC 標準ライブラリのヘッダーなどの個別のライセンス表記に従う |
 
 ## ソース公開とローカルビルド
 
-`build.cmd` が作る `out/player/` は、利用者が自分のビルドPCから再生PCへコピーするためのもの。リポジトリやReleaseにSDK・CRT・実行ファイル・再生用フォルダーのZIPは含めない。CIも実行物を配布せず、詳細ログはrunner内に置く。公開ログの範囲と全検証・Release限定診断の違いは[試験仕様](test-specification.md#ローカルとciの全検証)を参照する。
+`out/player/` はビルド PC から再生 PC へのコピー用。リポジトリや GitHub Release に SDK・CRT・実行ファイル・再生用フォルダーの ZIP を含めない。[CI](test-specification.md#ローカルとciの全検証) も実行物を配布せず、詳細ログはランナー内に置く。
 
 ## バイナリを再配布する場合
 

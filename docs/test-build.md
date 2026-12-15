@@ -1,221 +1,249 @@
 # ビルド設定・成果物とソースの監査
 
-Windows x64の開発者とCIが[全検証](test-specification.md#ローカルとciの全検証)で行う、ソース登録・ビルド設定・生成物の判定条件を示す。以下で「木の複製」や別ビルドを指定する否定確認は、担当者が監査規則を検証する際の入力例。通常の全検証が毎回作る変異入力は[監査の自己検査](#監査の自己検査)に示す。
+Windows x64 の[全検証](test-specification.md#ローカルとciの全検証)では、ソース・ビルド設定・成果物の監査と[監査の自己検査](#監査の自己検査)を毎回行う。**手動の否定例**は監査規則の変更時に、ソースの複製や別ビルドで1つずつ試す。
 
 ## ソース登録とビルド設定
 
-`scripts/check-project-layout.ps1` は登録・依存・文書を調べる。`scripts/verification/build-settings.ps1` は共有ライブラリ・製品・試験の各プロジェクトで、指定した構成のコンパイル設定を評価する。
+### 公開対象とプロジェクト構成
 
-`scripts/tests/project-layout.tests.ps1` は公開対象の複製へ「構成の整合」「製品の文字列の整形」「文書の見出しへのリンク」の違反を1つずつ加え、`check-project-layout.ps1` がその理由で拒否すること、コメントだけの言及と外部リンクを合格にすることをCIで確かめる。
+[コミット前の確認](development.md#コミット前の確認)では `scripts/check-public-source.ps1 -Tracked` で[公開対象一覧](../build/public-files.txt)と Git の追跡ファイルを大文字・小文字まで照合する。重複・欠落・生成物・ローカル専用パス・再解析ポイント・機器を選択済みの設定を拒否する。
 
-**構成の整合**
+`scripts/check-project-layout.ps1` はビルドせずに次を照合する。
 
-- 入力・操作　共有ライブラリのソース登録、両EXEからのプロジェクト参照と専用ソース登録、直接の層間include、`playback`・`control` の公開ヘッダー、SDK境界、`ui`・`main.cpp`・`playback_controller.h` の推移的なSDK非依存、下位層の試験群の直接の依存、試験ファイルと `suites.h` の表、Solution Items。
-- 合格条件　`check-project-layout.ps1` が共有一覧の読み込み漏れ・EXEへの二重読み込み・共有オブジェクトへの参照漏れ、ソースの登録漏れ・重複・存在しない項目・禁止依存・他層の内部ヘッダー・SDKへの推移的到達・下位層試験から再生エンジンやGUIへの直接の依存・表にない試験ファイル・試験ファイルのない表項目を拒否する。
+| 対象 | 合格条件 |
+|---|---|
+| 共有ライブラリと製品・試験の両 EXE | 共有ソース一覧はライブラリだけが1回読み込み、両 EXE は共有オブジェクトを参照する。専用ソースを含め登録漏れ・重複がなく、Solution Items に漏れ・実体のない項目がない |
+| 層と SDK | 直接の include が[層と依存の向き](architecture.md#層と依存の向き)に従い、他層の内部ヘッダーを使わない。`playback`・`control` の公開範囲と SDK 境界を守り、`ui`・`main.cpp`・`playback_controller.h` から SDK に推移的にも到達しない |
+| 試験 | 下位層の試験群は再生・制御・GUI に直接依存しない。試験ファイルと `suites.h` の表が一対一で対応する |
+| `src` の文字列整形 | `<format>`・`<print>`・iostream・文字列ストリーム・`<iomanip>`・`<locale>` の include、`std::format` 系・`std::print`・`std::to_chars` を拒否し、ファイルと行を示す。`//` コメントと `std::from_chars` 用の `<charconv>` は許す |
+| `README.md` と `docs/*.md` | 相対リンクのファイルと指定した見出しが存在する。外部リンクは対象外。見出しは小文字にし、文字・数字・`_`・`-`・空白だけを残して空白を `-` に置き換える。重複には `-1`・`-2` と順に付ける |
 
-**製品の文字列の整形**
+CI の `scripts/tests/project-layout.tests.ps1` は公開対象の複製で各違反を1つずつ試し、理由まで照合する。整形は `#include <format>`・`<sstream>` と `std::to_chars`・`std::format` の呼び出し、リンクは見出しの改名・存在しないファイルや断片を試す。コメントだけの言及と外部リンクは合格。
 
-- 入力・操作　`src` の全ソース。否定確認は、木の複製へ `#include <format>`・`<sstream>`、`std::to_chars`・`std::format` の呼び出し、`//` のコメントだけでの言及を1つずつ加えたもの。
-- 合格条件
+### コンパイル設定
 
-  - `check-project-layout.ps1` が `//` のコメントを除いた行で、`<format>`・`<print>`・iostream・文字列ストリーム・`<iomanip>`・`<locale>` のinclude、`std::format` 系・`std::print`・`std::to_chars` を拒否し、ファイルと行を示して失敗する。`std::from_chars` のための `<charconv>` は許す。
-  - コメントだけの言及は合格。ツールセットに依存しない。
+[Directory.Build.props](../Directory.Build.props) が指定する MSVC `14.52.37025` と Windows SDK を3プロジェクトで共用する。固定版の不在・別版の選択、`cl.exe`・`link.exe`・`dumpbin.exe`・ASan 構成で必要なランタイムの欠落はコンパイル前に失敗とする。
 
-**文書の見出しへのリンク**
+`scripts/verification/build-settings.ps1` は `MSBuild /getItem:ClCompile` で全構成の翻訳単位を評価し、違反した単位と値を示す。
 
-- 入力・操作　README.mdとdocs/*.mdの断片付きの相対リンク。否定確認は、木の複製で見出しを改名したもの、存在しないファイル・断片へのリンクを加えたもの。
-- 合格条件　`check-project-layout.ps1` がGitHubの規則（小文字、文字・数字・`_`・`-`・空白だけを残し、空白を `-`、重複に `-1`・`-2`）で求めた見出しの断片へ全リンクが解決することを確かめ、ないファイル・見出しを示して失敗する。
+| 構成 | CRT | `EnableASAN` | 全体最適化 |
+|---|---|---|---|
+| Debug | `/MTd` | 無効 | 無効 |
+| Debug-ASan | `/MTd` | 全単位で有効 | 無効 |
+| Release | `/MT` | 無効 | 起動ガード以外で有効 |
 
-**ビルドの設定**
+- 全構成で `LanguageStandard=stdcpp23`。`AdditionalOptions` は `/utf-8 /Zc:__cplusplus /arch:AVX2 /Zc:throwingNew /Zc:preprocessor /Brepro` の順に各1つ。起動ガードの `src/app/startup.cpp` と `src/wavplay/core/cpu_features.cpp` だけは同じ位置に `/arch:SSE4.2` を使う。
+- `cl` は競合時に最後の指定を採る。項目設定の後に渡る `AdditionalOptions` の重複や追加（`/arch:AVX512`・`/Od`・`/GL-`・`-std:c++latest`・`/Zc:preprocessor-` など）を拒否する。
+- Release の製品コードは `src/wavplay/ui`・`settings`・`playlist` 以下を `MinSpace`、ほかを `MaxSpeed` とする。
 
-- ツールセット　`Directory.Build.props` でMSVCを `14.52.37025` に固定する。製品・共有ライブラリ・試験で同じ版を選び、ビルド前に `cl.exe`、`link.exe`、`dumpbin.exe` と、ASan構成で使うランタイムの存在を確認する。固定版がない環境や別の版を指定したビルドでは、コンパイルに入る前に失敗する。
-- 入力・操作　全検証では3つのプロジェクトのDebug・Release・Debug-ASanを `MSBuild /getItem:ClCompile` で評価し、`planar_conversion` 群をコンパイルする。否定確認は木の複製の `build/Common.props`・`build/WavplaySources.props`・試験プロジェクトを1か所ずつ変えて行う。
-- 各翻訳単位　`LanguageStandard=stdcpp23`。CRTはReleaseで `/MT`、Debug・Debug-ASanで `/MTd`。`EnableASAN` はDebug-ASanの全翻訳単位で有効にする。追加オプションは `/utf-8 /Zc:__cplusplus /arch:AVX2 /Zc:throwingNew /Zc:preprocessor /Brepro` の順に各1つ。起動ガードの `src/app/startup.cpp` と `src/wavplay/core/cpu_features.cpp` では同位置が `/arch:SSE4.2`。clは最後の競合指定を採るため、MSBuildが項目の設定の後に渡す `AdditionalOptions` の追加・重複（`/arch:AVX512`・`/Od`・`/GL-`・`-std:c++latest`・`/Zc:preprocessor-` 等）を拒否する。
-- 最適化　全体最適化はReleaseだけにあり、起動ガードの2翻訳単位は全構成で除外する。Releaseの製品コードは `src/wavplay/ui`・`settings`・`playlist` 配下（下位ディレクトリを含む）が `MinSpace`、それ以外は `MaxSpeed`。違反は翻訳単位と値を示す。
-- コンパイル時　`_MSVC_LANG==202302L`・`_HAS_CXX26==0`・`__cplusplus==_MSVC_LANG`・`_MSVC_TRADITIONAL==0`・`NTDDI_VERSION==NTDDI_WIN11_GE`、`_WIN32_WINNT` と `WINVER` が `_WIN32_WINNT_WIN10`、`TCHAR` が `wchar_t` と同じ大きさであることを確かめる。SDK 10.0.26100では既定値が同じため、`NTDDI_VERSION` の固定を外してもこの検査では検出しない。
+全検証では `planar_conversion` 群のコンパイル時にも次を確かめる。
+
+- `_MSVC_LANG==202302L`、`_HAS_CXX26==0`、`__cplusplus==_MSVC_LANG`、`_MSVC_TRADITIONAL==0`。
+- `_WIN32_WINNT` と `WINVER` は `_WIN32_WINNT_WIN10`、`TCHAR` は `wchar_t` と同じ大きさ。`NTDDI_VERSION==NTDDI_WIN11_GE` は SDK 10.0.26100 の既定値でも成立し、`NTDDI_VERSION` の固定解除は検出できない。
+
+**手動の否定例**　`build/Common.props`・`build/WavplaySources.props`・試験プロジェクトの設定を1か所ずつ変える。
 
 ## マニフェスト・版情報・ReleaseのPE
 
-`scripts/verification/release-image.ps1` がバイナリに埋め込んだ値を検査する。マニフェストは全構成の両EXE、その他は各項目に示した成果物を使う。
+`scripts/verification/release-image.ps1` は全構成の `wavplay.exe` と `wavplay_tests.exe` からマニフェスト（resource #1）を抽出し、次の各項目が1件ずつあることを確かめる。
 
-**EXEに埋め込まれたマニフェスト**
+- `Wavplay.WindowsHost` の `assemblyIdentity`、Common Controls v6、Windows 10/11 互換
+- `PerMonitorV2`、`longPathAware`、`asInvoker` と `uiAccess=false`
 
-全構成の製品とテストからresource #1を抽出し、PerMonitorV2、Common Controls v6、Windows 10/11互換、longPathAware、asInvoker/uiAccess=falseを各1件確認する。
+以下は **Release の `wavplay.exe`** を対象とする。版は埋め込み情報、PE は `dumpbin /headers`、取り込みモジュールは `dumpbin /dependents` から判定する。エクスプローラーの表示やインライン展開に依存しない。
 
-**Releaseの版情報**
+| 項目 | 合格条件 | 手動の否定例 |
+|---|---|---|
+| 版情報 | 製品名・説明は `WAV Player`。ファイル・製品の版は文字列と固定値ともマニフェストの版と一致 | `build/app.manifest` の版だけを 1.0.0.1 に変更。VERSIONINFO のない `wavplay_tests.exe` も試す |
+| PE と[緩和策](architecture.md#命令セットの前提) | x64 の Windows GUI。`DllCharacteristics` の GUARD_CF（0x4000）と `CET compatible` の表示がない | `out\` 以外に `/guard:cf`・`/CETCOMPAT` 付きでビルド |
+| [スワップからの実行](architecture.md#メモリ配置) | ファイルヘッダーに `/SWAPRUN:CD,NET` の両フラグ（リムーバブル媒体 0x400、ネットワーク 0x800）がある | 複製の特性を 0x22・0x422・0x822 に変更 |
+| 取り込み DLL | 通常・遅延読み込みの名前が大小文字を除いて許可リストと完全に一致する。動的 CRT は許可外。過不足は名前で示す | `out\` 以外に WINMM（通常・遅延）や WINSPOOL.DRV（`.dll` 以外、通常）を追加してビルド。許可リストの追加・削除も試す |
+| デバッグディレクトリ | `coffgrp` の `(LTCG)`、`repro`、`cv` が各1件。`cv` はパスなしの `wavplay.pdb` を示す | リンクの `/Brepro /PDBALTPATH:%_PDB%` または `/GL`・`/LTCG` を除いてビルド |
 
-- 入力・操作　Releaseの `wavplay.exe` と埋め込みマニフェスト。否定確認は、木の複製の `build/app.manifest` の版を1.0.0.1にしたビルドと、VERSIONINFOのない `wavplay_tests.exe`。
-- 合格条件　`verify.ps1` が両実行ファイルのマニフェストに `Wavplay.WindowsHost` の `assemblyIdentity` が1つあることを確かめる。`wavplay.exe` の製品名・説明が `WAV Player` でない、またはファイル・製品の版（文字列と固定値）がマニフェストの版と一致しなければ失敗する。エクスプローラーのプロパティ画面は見ない。
+緩和策・スワップの違反では該当する設計、デバッグディレクトリの違反では `build/Common.props` のスイッチを示す。`wWinMain` による `core::lock_process_image` の呼び出しは製品の照会で別途確認する。
 
-**Releaseのプロセス全体の緩和策**
-
-- 入力・操作　Releaseの `wavplay.exe`。否定確認は `out\` 以外へ出力した `/guard:cf`・`/CETCOMPAT` 付きの検証用ビルド。
-- 合格条件　`verify.ps1` がPEヘッダーのフラグだけを読み、`DllCharacteristics` のGUARD_CF（0x4000）または `CET compatible` の表示があれば[設計の判断](architecture.md#命令セットの前提)を示して失敗する。ツールセットのコード生成・インライン展開に依存しない。
-
-**Releaseのスワップからの実行**
-
-- 入力・操作　Releaseの `wavplay.exe`。否定確認は、その複製のファイルヘッダーの特性を0x22・0x422・0x822に書き換えた入力。
-- 合格条件　`verify.ps1` がファイルヘッダーの特性だけを読み、`/SWAPRUN:CD,NET` の2つのフラグ（リムーバブル媒体0x400・ネットワーク0x800）のどちらかがなければ[メモリ配置](architecture.md#チューニングの入口)を示して失敗する。製品の `wWinMain` が `core::lock_process_image` を呼ぶことは自動では確かめず、製品の照会で確かめる。
-
-**Releaseの取り込みDLL**
-
-- 入力・操作　Releaseの `wavplay.exe`。否定確認は `out\` 以外へ出力した、WINMMを通常・遅延読み込みで、`.dll` 以外の名前のWINSPOOL.DRVを通常で追加した検証用ビルドと、許可リストからDLLを除いた・加えた場合。
-- 合格条件　`verify.ps1` が `dumpbin /dependents` から通常と遅延読み込みの取り込みモジュール名だけを読み、同スクリプトの許可リスト1つと大小文字を区別せず完全に一致しなければ、リスト外のモジュール、または取り込まれなくなったDLLの名前を示して失敗する。C/C++ランタイムのDLLはリストにないので、動的CRTへの依存もリスト外として拒否する。
-
-**Releaseのデバッグディレクトリ**
-
-- 入力・操作　Releaseの `wavplay.exe`。否定確認は、木の複製でリンクの `/Brepro /PDBALTPATH:%_PDB%` を除いた、または `/GL`・`/LTCG` を除いたReleaseのビルド。
-- 合格条件　`verify.ps1` が `dumpbin /headers` のデバッグディレクトリを読み、`coffgrp` の `(LTCG)` の印と `repro` の項目がそれぞれ1つ、`cv` が1つで `wavplay.pdb` をパスなしで示すことを確かめ、なければ `build/Common.props` の該当するスイッチを示して失敗する。PEヘッダーのデータだけを読む。
-
-**Release成果物の識別**
-
-- 入力・操作　Releaseのビルド直後。
-- 合格条件　`verify.ps1` がMSVC（`VCToolsInstallDir` の版）・Windows SDKの版と、`wavplay.exe`・`wavplay_tests.exe` のSHA-256を表示する。ツールセットが違えば正当に変わるので、ハッシュの一致は判定しない。
+`scripts/verify.ps1` は MSVC（`VCToolsInstallDir` の版）・Windows SDK の版と、Release の両 EXE の SHA-256 を表示する。ハッシュは成果物の識別に使い、ツールセットの違いで変わり得るため一致を求めない。
 
 ## コールバックと起動時の生成コード
 
-`scripts/verification/realtime-code.ps1` と `startup-code.ps1` を使う。Releaseは起動ガードの2翻訳単位を除きLTCGでビルドする。その `.obj` は中間表現なので、出荷するEXEの逆アセンブルまたはリンク時の `/FAcs` 一覧で生成コードを確認する。[最適化の方針](architecture.md#最適化の方針)
+`scripts/verification/` の `startup-code.ps1` と `realtime-code.ps1` は、Release の `wavplay.exe` と隣の PDB から得た `dumpbin /disasm:nobytes` を共用する。起動ガード以外は LTCG で `.obj` が中間表現のため、生成コードは最終 EXE の逆アセンブルかリンク時の `/FAcs` 一覧で確認する。[最適化の方針](architecture.md#最適化の方針)
 
-起動時は、ガードおよび製品側のCRT/TLS初期化、CPU要件を満たさなかった後の終了経路をSSE4.2の範囲に制限する。ガード通過後のコールバックには整数AVX2/BMIを含む別の[起動契約](architecture.md#命令セットの前提)を適用する。
+### 起動とアドレスの照合
 
-`dumpbin` が宛先を `シンボル名 (RVA)` と表示する場合、イメージベースを加えたアドレスと関数入口の名前を照合する。起動時の `atexit` に登録されるデストラクターは、従来の絶対アドレス表記とこの表記を読み、リンクマップを確認して到達経路を監査する。
+[命令セットの前提](architecture.md#命令セットの前提)に従い、起動ガード・製品側の CRT/TLS 初期化・CPU 要件を満たさない場合の終了処理を SSE4.2 の範囲に限る。ガード通過後のコールバックでは整数 AVX2/BMI、LZCNT・MOVBE などを以下の制約内で許す。
 
-**Releaseのコールバック経路の機械語**
+宛先が `シンボル名 (RVA)` の場合、RVA にイメージベースを加え、関数入口のアドレスと名前を照合する。起動時に `atexit` に登録するデストラクターは絶対アドレス表記も読み、リンクマップで到達経路を確かめる。
 
-- 入力・操作
+### コールバックと補充
 
-  - Releaseの `wavplay.exe` と隣のPDB。否定確認は、木の複製の `SegmentRenderer::render` に `OutputDebugStringW`・256 bit命令を生成する組み込み関数・AVX512の組み込み関数・可変長の `memcpy` を加え、または `silence` を `memset` に戻して `out\` 以外へ出力した検証用ビルドと、実際の逆アセンブルを書き換えた入力。
-  - いずれも `[Management.Automation.Language.Parser]::ParseFile` で `scripts/verify.ps1` から `Get-CheckedOutput` と `Assert-Rejected` の定義を取り出し、`scripts/verification/` の `disassembly.ps1`・`realtime-code.ps1`・`linked-image.ps1`・`startup-code.ps1` の関数定義を読み込む。
-  - `Assert-RealTimeCode` に、PDBを隣に置いた実行ファイルと `dumpbin.exe` のパスを渡して監査する。書き換えた入力は、`/disasm:nobytes` の呼び出しにだけ用意した出力を返す `Get-CheckedOutput` を後から定義して与える。呼び出し先と入口を `wavplay::ui`・`wavplay::settings`・`wavplay::playlist` の装飾名・非装飾名へ改名した入力も与える。
+関数名は大小文字を区別する。各入口から製品関数への直接呼び出しとジャンプを推移的にたどる。
 
-- 合格条件
+| 経路 | 入口と追跡範囲 | 判定 |
+|---|---|---|
+| コールバック | コールバック表の `switch_buffer`・`sample_rate_changed`・`asio_message`。`switch_buffer` 配下の `is_streaming` も独立した関数として残れば入口に加える | 下記の命令幅・呼び出し先・命令・分岐の全規則 |
+| 定常補充 | `PrefetchRing::Impl::fill_slots` と `wavplay::audio` の無名名前空間の全関数。間接呼び出しの変換カーネルは名前で探す。曲境界の `GaplessRun::advance_track` の手前で止める | 命令幅の規則だけを適用。取り込み関数・CRT・例外送出は許す。`fill_slots` がないか、カーネルが1つもなければ失敗 |
 
-  - `verify.ps1` が `dumpbin /disasm:nobytes` を大小文字を区別して読み、`switch_buffer`・`sample_rate_changed`・`asio_message`（コールバック表の項目）と、関数として残れば `is_streaming`（表の項目ではなく、`switch_buffer` の下で呼ばれる）から直接の呼び出し・ジャンプを推移的にたどる。
-  - 到達した製品の関数はインライン展開の形によらず許すが、サイズ優先でビルドする `wavplay::ui`・`wavplay::settings`・`wavplay::playlist` の関数（装飾名・非装飾名とも）に到達すれば、その関数を示して失敗する。取り込み関数は `SetEvent` だけを許す。整数AVX2/BMIとLZCNT・MOVBE等は起動契約と以下の命令規則の範囲で許す。
-  - 呼び出し先　ほかの取り込み関数、間接呼び出し、CRTの `memcpy`・`memset` を含む製品外の関数、`__chkstk`・GSクッキー・`__guard_*`・`_CxxThrowException`・`operator new/delete` は違反。
-  - 命令　浮動小数点の算術・変換・比較（VEX形式を含む）、許可した整数・移動命令以外のVEX命令、AVX512/EVEX、zmm・マスクレジスターのオペランド、AVX512のマスク命令 `k*` は違反。CRTのCPU判定（`__isa_available`・`__isa_enabled`・`__isa_inverted`・`__favor`）の読み取りも拒否する。
-  - 幅　YMMレジスターまたは `ymmword` オペランドを使う命令を拒否する。オペランドのない `vzeroupper` と `vzeroall` も拒否する。
-  - 診断　違反やint3の詰め物以外の解読できない行は関数と命令を示す。ラベル欠落はPDB、入口欠落は関数名を示して失敗する。
-  - 間接ジャンプは、製品関数の中で連続する4命令 `lea B,[イメージベース]`・`mov E,dword ptr [B+I*4+D]`・`add R,B`（RはEの64ビットでBと別）・`jmp R` からなり、表（イメージベース+D）が `jmp` より後ろの同じ関数内にあるMSVCのswitchの分岐だけを許して表示し、その表から先をデータとして読まない。間に別の命令が入る形（`lea` の巻き上げを含む）は間接ジャンプとして失敗する。
-  - 製品の関数・命令・ロック付き命令の数、取り込み関数の呼び出し、4 KiBのコードページを表示する。
+**共通の命令幅**　YMM レジスターまたは `ymmword` を使う命令と、オペランドのない `vzeroupper`・`vzeroall` を拒否する。
 
-**Releaseの補充の定常経路の機械語**
+**コールバック固有の規則**
 
-- 入力・操作　コールバック監査と同じ逆アセンブルを使う。否定確認は、木の複製で変換カーネル1つに256 bit命令を生成する組み込み関数を加え、`out\` 以外へReleaseをビルドして監査する。
-- 合格条件
+- 製品関数はインライン展開の形を問わない。ただしサイズ優先の `wavplay::ui`・`wavplay::settings`・`wavplay::playlist` に到達すれば、装飾名・非装飾名とも該当関数を示して失敗する。
+- 取り込み関数は `SetEvent` だけを許す。間接呼び出し、CRT の `memcpy`・`memset` を含む製品外の関数、`__chkstk`・GS クッキー・`__guard_*`・`_CxxThrowException`・`operator new/delete` は拒否する。
+- 浮動小数点の算術・変換・比較（VEX を含む）、許可した整数・移動命令以外の VEX、AVX512/EVEX、zmm・マスクレジスターのオペランド、マスク命令 `k*` を拒否する。CRT の CPU 判定値 `__isa_available`・`__isa_enabled`・`__isa_inverted`・`__favor` の読み取りも拒否する。
+- 間接ジャンプは製品関数内で次の4命令が連続する MSVC の switch だけを許し、検出時に表示する。R は E の64ビット版で B と異なる。表はイメージベース＋D にあり、`jmp` より後ろの同じ関数内に限る。表以降は命令として読まない。`lea` の巻き上げなどで連続しなければ失敗する。
 
-  - `PrefetchRing::Impl::fill_slots` と `wavplay::audio` の無名名前空間にある全関数を入口とする。変換カーネルは間接呼び出しなので、関数名から拾う。`fill_slots` が見つからない場合と、カーネルが1つも見つからない場合は失敗する。
-  - 製品の関数への直接の呼び出し・ジャンプをたどり、曲境界の `GaplessRun::advance_track` の手前で止める。到達した各関数にはコールバックと同じ幅の規則だけを適用する。取り込み関数、CRT、例外の送出はこの監査で許す。
-  - 補充を準備する `PrefetchRing::Impl::produce` と `GaplessRun::advance_track` は、YMMオペランドを使う命令と `vzeroupper` の件数を関数ごとに表示する。件数は参考値とする。
+```text
+lea B,[イメージベース]
+mov E,dword ptr [B+I*4+D]
+add R,B
+jmp R
+```
 
-**ReleaseのCRTの表明**
+違反や `int 3` の詰め物以外の解読不能行は関数と命令を、ラベル欠落は PDB を、入口欠落は関数名を示して失敗する。
 
-- 入力・操作　Releaseの `wavplay.exe` と隣のPDB。否定確認は、PDB付きのDebugの `wavplay.exe`、木の複製で `build/Common.props` のReleaseの `NDEBUG` を除いたRelease、規則が何も返さない複製。
-- 合格条件
+**参考値**　コールバックでは製品関数・命令・ロック付き命令の数、取り込み関数の呼び出し、4 KiB のコードページを表示する。補充の準備と曲境界（`PrefetchRing::Impl::produce` と `GaplessRun::advance_track`）は関数ごとに YMM 命令と `vzeroupper` の件数を示す。
 
-  - `build/Common.props` はReleaseだけに `NDEBUG` を定義し、製品の表明は標準の `assert` のままDebugだけで評価する。`verify.ps1` が機械語監査と同じ `dumpbin /disasm:nobytes` の出力に `_wassert`（ラベルまたは呼び出し先）があれば、Releaseが `NDEBUG` を定義し、製品のソースがそれを取り消さないことを求めて失敗する。
-  - `switch_buffer` に `call _wassert` を挿入した複製を拒否することも確かめる。名前だけを読み、インライン展開の形に依存しない。
+### CRT の表明・出力・ブロック関数
 
-**ReleaseのCRTのstdioと変換のブロック関数**
+同じ逆アセンブルの名前で判定し、インライン展開の形は問わない。
 
-- 入力・操作　Releaseの `wavplay.exe` と隣のPDB。否定確認は、木の複製で `DriverSession` の報告に `std::fputs` を加えたRelease、モノPCM16→Int16の `core::copy_block` を `std::memcpy` に戻したRelease、規則の片方を何も返さないようにした関数。
-- 合格条件
+| 対象 | 拒否するもの |
+|---|---|
+| 製品の表明 | `_wassert` のラベル・呼び出し先。標準の `assert` は Debug だけで評価し、`build/Common.props` で Release だけに定義する `NDEBUG` を製品で取り消さない |
+| CRT の stdio 出力 | `fputs`・`fwrite`・`fputc`・`puts`・`__stdio_common_vf(w)printf` 系などがラベルか操作対象に現れる。終了処理の `_fflush_nolock` などは対象外 |
+| 変換 | `wavplay::audio` から `memcpy`・`memmove`・`memset` への直接の `call`・`jmp`。関数自身の名前空間で判定し、引数の型は除く。違反時は関数と命令、対象関数がないときは PDB を示す |
 
-  - `verify.ps1` が機械語監査と同じ逆アセンブルで、CRTのstdioの出力関数（`fputs`・`fwrite`・`fputc`・`puts`・`__stdio_common_vf(w)printf` 系など）の名前がラベルか操作対象にあれば失敗し、`wavplay::audio` の関数（引数の型ではなく関数自身の名前空間で判定する）から `memcpy`・`memmove`・`memset` への直接の `call`・`jmp` があれば関数と命令を示して失敗する。
-  - `wavplay::audio` の関数がなければPDBを示して失敗する。`switch_buffer` へ挿入した `call fputs` と、最初の `wavplay::audio` の関数へ挿入した `call memcpy`（名前のみ、名前とRVAの両形式）を拒否することも確かめる。CRTの終了処理の `_fflush_nolock` などは対象にしない。名前だけを読み、インライン展開の形に依存しない。
+### 生成コードに対する手動の否定例
+
+| 対象 | 変更する入力 |
+|---|---|
+| コールバック | `SegmentRenderer::render` に `OutputDebugStringW`、256 bit 命令や AVX512 を生成する組み込み関数、可変長 `memcpy` を個別に追加。`silence` を `memset` に戻す例も試す |
+| 定常補充 | 変換カーネル1つに256 bit 命令を生成する組み込み関数を追加 |
+| 表明 | PDB 付き Debug 製品、`build/Common.props` から `NDEBUG` を除いた Release |
+| 出力・変換 | `DriverSession` の報告に `std::fputs` を追加。モノ PCM16 → Int16 の `core::copy_block` を `std::memcpy` に変更 |
+
+コールバックと補充の検証用 Release は `out\` 以外へ出力する。実際の逆アセンブルを書き換えて試す場合も次の関数を使う。
+
+1. `[Management.Automation.Language.Parser]::ParseFile` で `scripts/verify.ps1` から `Get-CheckedOutput` と `Assert-Rejected` を取り出す。`scripts/verification/` の `disassembly.ps1`・`realtime-code.ps1`・`linked-image.ps1`・`startup-code.ps1` の関数定義も読み込む。
+2. 書き換えた入力では、`/disasm:nobytes` にだけその出力を返すよう `Get-CheckedOutput` を再定義する。入口と呼び出し先を `wavplay::ui`・`wavplay::settings`・`wavplay::playlist` の装飾名・非装飾名へ改名する例も試す。
+3. `Assert-RealTimeCode` に PDB を隣に置いた EXE と `dumpbin.exe` のパスを渡す。
 
 ## 監査の自己検査
 
-実際の `dumpbin /headers`・`/dependents` の出力と逆アセンブルの、メモリ上の複製。各複製に違反を1つ加える。
+監査合格後、`verify.ps1` は `dumpbin /headers`・`/dependents`・逆アセンブルの出力をメモリ上に複製する。違反を1つずつ加え、同じ監査がその理由で拒否しなければ失敗とする。命令の挿入には実際に見つかった入口を使う。
 
-実際の監査が合格した後、`verify.ps1` が各複製を同じ判定に通し、加えた違反の理由で拒否されなければ失敗する。挿入は監査が見つけた入口に行うので、特定のコードの形を前提にしない。規則を1つずつ無効にした監査スクリプトの複製では、その規則の件で失敗する。
+| 対象 | 拒否する入力 |
+|---|---|
+| PE・取り込み DLL（9件） | コンソールの副系統、GUARD_CF、`CET compatible`、ネットワーク媒体のスワップ指定欠落、LTCG の印の欠落、パス付き PDB、`repro` 欠落、リスト外の DLL、取り込みの消えた DLL |
+| コールバック（19件＋条件付き1件） | 下記16件の挿入、入口の改名、入口の `wavplay::ui` への改名、ラベル削除。呼び出し先が関数として残れば、その関数も `wavplay::ui` に改名 |
+| 補充（3件） | `fill_slots` と最初の変換カーネルに各1件の YMM 命令。`fill_slots` に一覧にない RVA を伴う呼び出し |
+| CRT | `switch_buffer` に `call _wassert` と `call fputs`。最初の `wavplay::audio` 関数に `call memcpy`（名前のみ・名前と RVA の両形式） |
+| 起動 | 起動ガードでの `vmovdqu ymm0,ymmword ptr [rcx]` と `call rax`、初期化関数での `vzeroupper` と CPU 確認前の `run_application` 呼び出し。デストラクター登録での名前と RVA の不一致・範囲外の RVA |
 
-- PEヘッダー・取り込みDLL　コンソールの副系統、GUARD_CF、`CET compatible`、ネットワーク媒体のスワップの印の欠落、LTCGの印の欠落、PDBのパス、`repro` の欠落、許可リスト外のDLL、取り込まれなくなったDLLの9件。
-- 逆アセンブルはコールバック19件と補充3件の計22件を拒否することを確かめる。コールバックからたどった呼び出し先が関数として残れば、その関数を `wavplay::ui` に改名する1件を加える。
+コールバックの挿入先は `switch_buffer` の最初の命令の直後。補充と合わせた基本22件のうち、下記の幅違反2件と補充の YMM 命令2件は命令幅を理由に拒否する。
 
-  - コールバック　`switch_buffer` の最初の命令の直後に、`OutputDebugStringW` の取り込み呼び出し、`call rax`、`jmp` より前の表を読むswitchの形、`addsd`、`__chkstk`、`operator new`、zmmのオペランド、YMMオペランドを使うAVX512の `vmovdqu64`、`vmovdqu ymm0,ymmword ptr [rcx]`、`vzeroupper`、`vaddsd`、`__isa_available` の読み取り、`memcpy`、存在しない呼び出し先、名前とRVAの不一致、データの行をそれぞれ挿入する。入口の改名、入口の `wavplay::ui` への改名、ラベルの削除も試す。名前とRVAが一致する呼び出しの合格も確認する。
-  - 補充　`fill_slots` と最初の変換カーネルに、それぞれYMM命令を挿入する。コールバックのYMM命令・`vzeroupper` と合わせた4件は幅の規則を理由に拒否する。`fill_slots` には一覧に存在しないRVAを伴う呼び出しも挿入する。
+- **幅**　`vmovdqu ymm0,ymmword ptr [rcx]`、`vzeroupper`。
+- **命令と CPU 判定**　`addsd`、`vaddsd`、zmm オペランド、YMM を使う AVX512 の `vmovdqu64`、`__isa_available` の読み取り。
+- **呼び出しと分岐**　`OutputDebugStringW` の取り込み呼び出し、`call rax`、`jmp` より前の表を読む switch、`__chkstk`、`operator new`、`memcpy`。
+- **逆アセンブル**　存在しない呼び出し先、名前と RVA の不一致、データ行。
 
-CRTの表明・stdio・ブロック関数は前節の挿入例を拒否する。`scripts/verification/startup-code.ps1` は実際の起動ガードでの `vmovdqu ymm0,ymmword ptr [rcx]` と `call rax`、初期化関数での `vzeroupper` とCPU確認前の `run_application` 呼び出しをそれぞれ拒否する。デストラクター登録は絶対アドレスと名前＋RVAの両形式の合格、名前とRVAの不一致と範囲外のRVAの拒否を確認する。ビルド設定・マニフェスト・版情報の監査には同じ自動自己検査がない。
+名前と RVA の一致する呼び出し、デストラクター登録の絶対アドレス・名前＋RVA の両形式は合格とする。
+
+ビルド設定・マニフェスト・版情報は自己検査の対象外。手動では監査スクリプトの複製で規則を1つずつ無効にし、該当の自己検査が失敗することを確かめる。CRT では対象の規則だけが何も返さないようにする。
 
 ## 実装レビューと手動での再現性確認
 
-**コールバックからの到達範囲**
+### 再生経路のレビュー
 
-- 担当者は `playback/segment_renderer.cpp`、`stream::PrefetchRing::Consumer` の `pop`・`read_failed`、`PrefetchRing::pop_block`、`PlaybackSignal` と `core/block_copy.h` のインライン操作を変更時に読み、確保・待機・ディスクI/O・ログ・GUI呼び出しがないことを確認する。スピン待ちや処理の意味の変化は機械語の自動監査では分からない。ASanでメモリ境界、出力バッファーの照合で形式と左右順を確認する。[スレッドとリアルタイム境界](architecture.md#スレッドとリアルタイム境界)
-- 各公開再生入口で最終位置の確定まで排他を保つことをコードで確認する。並行再生要求をドライバー照会前に拒否する挙動は既存の自動試験で確認する。
-- ファイルのopen・reopen・読み取りと一覧読み込みの最中に、必要なスレッドのエラーモードが立つことをコードで確認する。媒体のないカードリーダーまたは光学ドライブがある場合は、システムのダイアログを出さず、除外または読み取りエラーになることを手動でも確認する。
+| 対象 | コードで確認すること | 補足の確認 |
+|---|---|---|
+| [コールバック](architecture.md#スレッドとリアルタイム境界) | 確保・待機・ディスク I/O・ログ・GUI 呼び出しがない。機械語監査で分からないスピン待ちや処理の意味の変化も調べる | ASan でメモリ境界、出力バッファーの照合で形式と左右順 |
+| 公開再生入口 | 最終位置の確定まで排他を保つ | 自動試験で並行再生要求をドライバー照会前に拒否 |
+| ファイルと一覧 | open・reopen・読み取り・一覧読み込み中に必要なスレッドのエラーモードが立つ | 空のカードリーダーや光学ドライブがあれば、システムのダイアログなしで除外または読み取りエラーになる |
 
-**同一条件からのRelease再ビルド**
+コールバックの変更時は `playback/segment_renderer.cpp`、`stream::PrefetchRing::Consumer` の `pop`・`read_failed`、`PrefetchRing::pop_block`、`PlaybackSignal` と `core/block_copy.h` のインライン操作を読む。
 
-両EXEは `/Brepro`（cl・link）と `/PDBALTPATH:%_PDB%` でビルドし、時刻とPDBのGUIDを内容のハッシュに、デバッグディレクトリのPDBをファイル名だけにする。`/Brepro` は文書化されていないため、再現性は再ビルドで確認する。
+### 同一条件からの Release 再ビルド
 
-1. 同じコミット・ツールセット・SDK・ソース配置から、既存出力のない2つの一時ディレクトリへ `MSBuild src\app\wavplay.vcxproj /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:BaseOutputPath=<一時ディレクトリ>\` を実行し、`wavplay.exe` のSHA-256を比べる。
-2. `dumpbin /headers` のデバッグディレクトリは `cv` に `wavplay.pdb` だけを示し、`repro` の項目を持つ（`verify.ps1` の監査対象）。
-3. 通常のビルドで既存PDBへ再リンクすると、非増分リンクでもPDBの世代が進みハッシュが変わることがあるため、比べるのは再ビルドどうしとする。製品EXEの不一致は調査し、原因を説明せず再現性を認定しない。試験コードは `std::format` を使い、試験EXEの一致は製品EXEとは別に扱う。LTCGでは配置も生成コードに影響し得るため、異なるソース配置間のバイト一致をこの確認の条件にしない。
+両 EXE は `/Brepro`（cl・link）で時刻と PDB の GUID を内容のハッシュから決め、`/PDBALTPATH:%_PDB%` で PDB のファイル名だけを残す。`/Brepro` は文書化されていないため、次の手順で再現性を確認する。
+
+1. コミット・ツールセット・SDK・ソース配置をそろえ、空の一時ディレクトリ2つを出力先にしてそれぞれ `MSBuild src\app\wavplay.vcxproj /t:Rebuild /p:Configuration=Release /p:Platform=x64 /p:BaseOutputPath=<一時ディレクトリ>\` を実行する。
+2. `dumpbin /headers` で [PE の監査](#マニフェスト版情報releaseのpe)と同じく `cv` が `wavplay.pdb` だけを示し、`repro` があることを確かめる。
+3. `wavplay.exe` の SHA-256 を比べる。差があれば調査し、原因を説明できるまで再現性を認定しない。
+
+既存 PDB への再リンクでは非増分でも PDB の世代が進み得る。LTCG ではソース配置も生成コードに影響するため、同じ配置の再ビルド同士を比べる。`std::format` を使う試験 EXE は別に扱う。
 
 ### Release 2版の配置比較
 
-基準版と候補版のReleaseフォルダーに、それぞれ同じビルドの `wavplay.exe` と `wavplay.map` を用意する。対応する `wavplay.pdb` があれば同じ場所に置く。製品を起動せず、Windows PowerShell 5.1から次のように実行する。[配置比較コマンド](../scripts/compare-release-layout.ps1)
+基準版と候補版の各フォルダーに同じビルドの `wavplay.exe` と `wavplay.map` を置き、対応する `wavplay.pdb` があれば添える。製品を起動せず Windows PowerShell 5.1 で[配置比較コマンド](../scripts/compare-release-layout.ps1)を実行する。EXE と MAP の取り違えなどはエラーになる。
 
 ```powershell
 .\scripts\compare-release-layout.ps1 -BaselineDir .\out\baseline -CandidateDir .\out\candidate -ReportPath .\out\layout.json
 ```
 
-画面には主要関数と共有状態の移動量、JSONには両EXEのSHA-256、対応したシンボル、移動量が連続する範囲、命令とセクションの差を出す。位置は各イメージの先頭からの相対アドレス（RVA）、移動量は候補版から基準版を引いたバイト数。定数の集計はリンクマップの `__xmm@`・`__real@` シンボルを対象とし、詳細には所属オブジェクトも記録する。
+画面には主要関数・共有状態の移動量を、JSON には両 EXE の SHA-256 と次の詳細を出す。
 
-64バイト境界をまたぐ命令は、静的にたどれた範囲で関数内の位置を示す。再配置に伴う参照先の変位、命令や即値の変更、確定できない差を区別する。固定版の `dumpbin` がない環境では命令欄を `Unavailable` とし、配置とセクションの比較結果を保存する。セクションのバイト差は両版にある長さで数え、追加・削除されたバイト数を別に示す。EXEとMAPの取り違えなどの入力異常はエラーになる。
+- **配置**　対応シンボルと移動量の連続範囲。位置はイメージ先頭からの RVA、移動量は候補版から基準版を引いたバイト数。定数はリンクマップの `__xmm@`・`__real@` を集計し、所属オブジェクトも記録する。
+- **命令**　静的にたどれた範囲で64バイト境界をまたぐ命令の関数内位置を示す。再配置による参照先の変位、命令・即値の変更、未確定の差を区別する。固定版 `dumpbin` がなければ命令欄は `Unavailable` とし、配置・セクションの比較を保存する。
+- **セクション**　共通の長さでバイト差を数え、追加・削除したバイト数は別に示す。
 
-**再生中に動く経路のページ数と行数**
+#### 再生中に動く経路のページ数と行数
 
-区間の再生中に繰り返し動く4つの経路について、その関数の命令が載る4 KiBページと64バイト行の数を版ごとに数え、画面とJSONの `Summary.Footprints` に「基準 → 候補」で示す。挙動を変えない整理では、どの経路でもページ数が増えないことを確かめる。
+画面と JSON の `Summary.Footprints` に、各経路の命令が載る4 KiB ページ数と64バイト行数を「基準 → 候補」で示す。挙動を変えない整理では全経路でページ数が増えないことを確かめる。
 
-| 経路 | 数える関数 |
+| 経路 | 対象 |
 |---|---|
-| `Callback` | コールバック表の3関数と、そこから呼ぶ無音化・停止理由の記録・リングの取り出し |
-| `Refill` | 読み込みスレッドの補充（`run_producer`・`produce`・`fill_slots`、`GaplessRun` の読み取り・バッチの算出・曲境界、`read_checked_planar`、`read_exact_at`） |
-| `Control` | 制御スレッドの定期起床（`wait_for_stop` と期限付きの待機、再生要求の進捗の更新、コントローラーの `poll`、進捗の通知） |
-| `Display` | UIスレッドの進捗1回分（メッセージループ、ウィンドウ手続き、`refresh`、時刻の文字列、時間欄での文字列の保存と変化分の描画） |
+| `Callback` | コールバック表の3関数と無音化・停止理由の記録・リングの取り出し |
+| `Refill` | `run_producer`・`produce`・`fill_slots`、`GaplessRun` の読み取り・バッチ算出・曲境界、`read_checked_planar`、`read_exact_at` |
+| `Control` | 定期起床時の `wait_for_stop` と期限付き待機、再生要求の進捗更新、コントローラーの `poll`、進捗通知 |
+| `Display` | 進捗1回分のメッセージループ、ウィンドウ手続き、`refresh`、時刻の文字列、時間欄の文字列保存と差分描画 |
 
-- 数え方　リンクマップにある関数の入口から、落ちていく先と関数内への直接分岐をたどる。呼び出し先と、解決できない間接ジャンプの先はたどらない。展開されて入口のない関数は呼び出し元に含まれる。変換カーネルは形式ごとに1つしか動かないので、経路には入れない。
-- 例外の送出にしか進まない命令　戻りにも関数外へのジャンプにも届かず、`int 3` で終わるだけの命令（戻らない呼び出しの後など）は `TrapOnlyInstructions` に分け、ページと行には数えない。関数の末尾だけがページ境界を越えても、通常の経路のページ数は増えない。
-- 途中までの関数　解読できない命令や間接ジャンプで止まった関数は `OpenFunctions` に数える。その経路の値は下限になる。
-- 限界　状態の変化・故障・届いたメッセージの処理など、毎回は動かない関数は経路に入れていない。関数の中のどの分岐を実際に通るかは区別しない。CRTとWindowsの呼び出し先、データの読み書きも対象外。経路に入れる関数は `scripts/verification/layout-image.ps1` の名前の規則で決まり、関数名を変えたらその規則も直す。
+- `scripts/verification/layout-image.ps1` の名前の規則で関数を選ぶ。改名時は規則も更新する。リンクマップの入口から次の命令と関数内の直接分岐をたどり、インライン展開分は呼び出し元に含める。
+- 戻りや関数外ジャンプに届かず `int 3` だけで終わる命令は `TrapOnlyInstructions` に分け、ページ・行に数えない。解読不能命令や未解決の間接ジャンプで止まる関数は `OpenFunctions` に数え、その経路の値は下限とする。
+- 関数内で実際に通る分岐は区別しない。呼び出し先（CRT・Windows を含む）、データの読み書き、毎回は動かない状態変化・故障・メッセージ処理、形式ごとに1つだけ動く変換カーネルは除く。
 
 ### 先読みの実測比較
 
-初期充填には `--measure-prefetch`、再生中の補充を模擬するには `--measure-prefetch-stream` を使う。どちらも試験用WAVを生成し、ASIO機器を必要としない。たとえば24/32入力の全件検査を含む条件は、リポジトリ直下で次のように測る。
+同じ PC の Release ビルドで AC 電源・電源プランをそろえ、コンソールを前面に保つ。他のビルド・試験・測定は止める。各コマンドが試験用 WAV を生成し、ASIO 機器は不要。リポジトリ直下で実行する。
 
 ```powershell
 .\out\x64\Release\wavplay_tests.exe --measure-prefetch ext24in32
 .\out\x64\Release\wavplay_tests.exe --measure-prefetch-stream ext24in32
-```
-
-入力は `pcm16`（既定）、`pcm24`、`pcm32`、`ext24in32`、`float32`、`extfloat32`。第2引数で無損失変換できるASIO出力型を指定できる。たとえば `--measure-prefetch-stream pcm24 ASIOSTInt32LSB` はステレオPCM24から32 bit整数出力への補充を測る。初期充填の比較には `--measure-prefetch` の予熱後の中央値と読み取り回数を使う。
-
-リング1周当たりの補充頻度を比較する場合は、出力型に続けて `2`、`4`、`8` のいずれかを指定する。指定すると同じ約30秒の音源を使い、読み取り量と変換バッチを既定のまま、リング生成時に通知間隔を決める。PCM16・PCM24のステレオランプは、別の実行で同じ6条件の全フレームを32 bit整数出力の左右の期待値・終端と照合できる。
-
-```powershell
 .\out\x64\Release\wavplay_tests.exe --check-prefetch-pcm pcm24 2
 .\out\x64\Release\wavplay_tests.exe --measure-prefetch-stream pcm24 ASIOSTInt32LSB 2
 ```
 
-補充は1回の実行で次の6条件を順に測る。44.1 kHz・幅16の行は幅と量の両方の基準に使う。幅の単位は1ブロック当たりのフレーム数。
+- **初期充填**　`--measure-prefetch` の予熱後の中央値と読み取り回数を比べる。`ext24in32` は 24/32 入力の全件検査を含む。
+- **補充**　`--measure-prefetch-stream` で再生中の補充を模擬する。最終行はステレオ PCM24 → 32 bit 整数出力の例。
+- **出力照合**　`--check-prefetch-pcm` で PCM16・PCM24 のステレオランプを読み、補充と同じ6条件の全フレームを32 bit 整数出力の左右の期待値・終端と照合する。
 
-| 系列 | サンプルレートと幅 | 比較のしかた |
+両測定の入力は `pcm16`（既定）、`pcm24`、`pcm32`、`ext24in32`、`float32`、`extfloat32`。第2引数には無損失変換できる ASIO 出力型を指定できる。
+
+#### 補充の条件
+
+通知頻度の省略時は製品と同じリング1周8回、音源約13秒で13列を出力する。出力型の後に `2`・`4`・`8` のいずれかを指定すると共通の約30秒の音源を使い、リング生成時に通知間隔を決める。読み取り量と変換バッチは既定のままにする。
+
+1回で次の6条件を順に測る。幅は1ブロックのフレーム数。44.1 kHz・幅16を最初の2系列で共用する。
+
+| 系列 | レートと幅 | 比較方法 |
 |---|---|---|
-| 幅 | 44.1 kHzで8、16、64 | 1起床の元データ量がほぼ等しい条件で、ブロック幅による変換・格納経路の差を見る。 |
-| 量 | 幅16で44.1、88.2、176.4 kHz | 元データ量がほぼ1倍・2倍・4倍になる3点で、CPU時間を「起床当たりの固定費＋元データのバイト数×バイト当たりの費用」に当てはめる。 |
-| 継続 | 96 kHz・幅256 | 過去と同じレート・幅で再測定する。旧出力のCPU時間はハーネスを含むプロセス全体の合計なので、今回の生産者1起床の値と直接比較できない。 |
+| 幅 | 44.1 kHz で8、16、64 | 1起床の元データ量をほぼ一定にして変換・格納経路を比べる |
+| 量 | 幅16で44.1、88.2、176.4 kHz | 元データ量がほぼ1・2・4倍の3点に「CPU 時間＝起床の固定費＋バイト単価×元バイト数」を当てはめる |
+| 継続 | 96 kHz・幅256 | 同条件で再測定する。ハーネスを含むプロセス全体の旧 CPU 時間は生産者1起床の値と直接比較できない |
 
-各行には、初期充填後の起床数、1起床の読み取り回数と生産者のCPU時間（µs）の中央値・最小・最大、元データのバイト数の中央値を表示する。頻度を省略すると、製品と同じ既定の8回／周で約13秒の音源を測り、従来の13列を出力する。ハーネスは `Sleep(10)` から戻るたびにプロセスの読み取り回数と転送バイト数を採る。読み取りが続いた周期を1起床にまとめ、最後の読み取りの後に行う変換も含めるため、次の読み取りのない周期までの生産者サイクル差を採る。末尾の短い補充も集計に含む。回数とバイト数はキャッシュされた試験用WAVへのI/Oを表す。
+#### 集計と判定
 
-頻度を指定した場合は、1起床の元バイト数の最大値、初期充填後から最終フレームを取り出した直後までの生産者の総CPU時間（µs）、その総CPU時間を有効フレーム数から求めた再生秒数で割った値（µs／再生秒）を追加する。
+- **測定単位**　`Sleep(10)` ごとにプロセスの読み取り回数と転送バイト数を採る。連続した読み取り周期を1起床とし、最後の変換を含めるため次の読み取りのない周期までの生産者サイクル差を使う。末尾の短い補充も含む。I/O はキャッシュ済み試験用 WAV に対する値。
+- **時間**　起動時に時刻カウンター（TSC）を `QueryPerformanceCounter` で校正し、`QueryThreadCycleTime` の差分を µs に換算する。実行コア・周波数に依存する概算のため、同一 PC の補充費用の比較に限る。
+- **出力**　初期充填後の起床数、1起床の読み取り回数と生産者 CPU 時間（µs）の中央値・最小・最大、元バイト数の中央値を示す。頻度指定時は元バイト数の最大、初期充填後から最終フレーム取り出し直後までの生産者総 CPU 時間（µs）、これを有効フレームの再生秒数で割った値（µs／再生秒）も出す。
+- **成立条件**　各条件で20回以上の起床を観測する。空ブロック・読み取り失敗がなく、全有効フレームを取り出して EOF に達すること。
+- **反復**　各構成を3回以上測り、往路と復路で実行順を反転する。各実行の起床中央値を集め、その中央値を代表値、最小・最大を反復範囲とし、比較する2条件の範囲の重なりを記録する。
 
-起動時に時刻カウンター（TSC）を `QueryPerformanceCounter` で校正し、その係数で `QueryThreadCycleTime` の差分をµsに換算する。CPU時間は実行コアと周波数に依存する概算で、用途はこのPCでの補充費用の比較に限る。条件ごとに20回以上の起床を観測し、空ブロックや読み取り失敗がなく、全有効フレームを末尾まで取り出してEOFに達したことを確認する。
+読み取り単価には変換準備やバッチ公開など、読み取りとともに回数が変わる費用も含む。
 
-各構成を少なくとも3回測り、実行順を往路と復路で反転する。各実行の起床中央値を取り、その反復間の中央値を条件の代表値、最小・最大を反復範囲とする。比較する2条件について、反復範囲の重なりを記録する。
+| 推定方法 | 条件と計算 |
+|---|---|
+| 2条件の差 | 入力形式・出力型・レート・幅をそろえ、元データ量がほぼ等しく読み取り回数が異なる2条件で、CPU 時間差を回数差で割る |
+| 最小二乗法 | 入力形式・出力型ごとに幅16の3レート×読み取り量3種類の9点に「CPU 時間＝起床の固定費＋バイト単価×元バイト数＋読み取り単価×読み取り回数」を当てはめる |
 
-読み取り1回の費用は、入力形式・出力型・レート・幅をそろえ、元データ量がほぼ等しく読み取り回数が異なる2条件で、CPU時間の差を回数の差で割って見積もる。3種類の読み取り量をまとめて比較する場合は、入力形式・出力型ごとに、幅16の3レート×3種類の9点に「CPU時間＝起床当たりの固定費＋バイト単価×元バイト数＋読み取り単価×読み取り回数」を最小二乗法で当てはめる。読み取り単価には、読み取りとともに回数が変わる変換準備やバッチ公開の費用も含む。
-
-同じPCのReleaseビルドを使い、AC電源・電源プランをそろえ、測定するコンソールを前面に保つ。測定中は他のビルド・試験・測定を止める。生の出力とコミット、ツールセット、SDK、最適化、ソース配置、電源条件、実行順は `private/results/` の日付付きフォルダーに保存する。
+生の出力とコミット、ツールセット、SDK、最適化、ソース配置、電源条件、実行順は `private/results/` の日付付きフォルダーに保存する。
